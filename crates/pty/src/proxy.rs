@@ -1303,7 +1303,7 @@ pub async fn run_proxy(
         // (bsd/kern/tty.c ttioctl): without this, every mirror update after
         // the initial one fails with EIO, freezing the outer fg pgrp on the
         // inner shell and breaking multiplexer agent detection
-        // (herdr/tmux/workmux) and SIGWINCH routing. Under isolation we never
+        // (herdr/tuios/rex/tmux/workmux) and SIGWINCH routing. Under isolation we never
         // move the outer fg pgrp, so the default disposition stays.
         unsafe {
             libc::signal(libc::SIGTTOU, libc::SIG_IGN);
@@ -2735,7 +2735,7 @@ async fn feedback_tick_loop(notify: Arc<Notify>, handler: Arc<Mutex<InputHandler
 /// the inner shell its own session + controlling terminal. The legacy inverted
 /// `session_isolation` alias applies when `agent_tracking` is unset. With both
 /// unset the default is per topology: mirror inside a multiplexer (tmux, herdr,
-/// workmux) where agent discovery matters, and isolate on a direct terminal so
+/// tuios, rex, workmux) where agent discovery matters, and isolate on a direct terminal so
 /// `/dev/tty` password prompts and job control work there.
 fn effective_isolation(exp: &config::ExperimentalConfig, in_multiplexer: bool) -> bool {
     if let (Some(tracking), Some(isolation)) = (exp.agent_tracking, exp.session_isolation) {

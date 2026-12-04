@@ -1,7 +1,8 @@
 # Termcmp — bash init (sourced near the top of .bashrc).
 # Exec's termcmp as a PTY proxy in any terminal with a real TTY; unknown
 # terminals run with the safe rendering profile.
-# herdr-managed panes are recognized and each launches its own proxy.
+# herdr-, rex-, and tuios-managed panes are recognized and each launches
+# its own proxy.
 #
 # Test seams (used by scripts/check-bash-smoke.sh):
 #   TERMCMP_INIT_NO_AUTORUN=1       source this file as pure definitions
@@ -19,9 +20,9 @@
 #   2 — inconclusive (ps failure, disappeared PID, pathological depth);
 #       callers treat this as "uncertain" and take the safe path (honor
 #       the guard)
-#   3 — a herdr server was hit first: this shell is a fresh herdr pane,
-#       and any termcmp higher in the ancestry belongs to an OUTER
-#       terminal wrapping herdr, not to this pane
+#   3 — a herdr, rex, or tuios server was hit first: this shell is a fresh
+#       herdr/rex/tuios pane, and any termcmp higher in the ancestry
+#       belongs to an OUTER terminal wrapping the multiplexer, not to this pane
 _tc_ancestor_is_proxy() {
   local pid=$PPID comm
   local -i depth=0
@@ -36,6 +37,8 @@ _tc_ancestor_is_proxy() {
     comm="${comm#-}"
     [[ "$comm" == "termcmp" ]] && return 0
     [[ "$comm" == "herdr" ]] && return 3
+    [[ "$comm" == "rex" ]] && return 3
+    [[ "$comm" == "tuios" ]] && return 3
     if ! pid=$(ps -o ppid= -p "$pid" 2>/dev/null); then
       return 2
     fi
@@ -88,12 +91,12 @@ __termcmp_should_proxy() {
     # VSCode's integrated bash and would incorrectly disable the proxy
     # there. Fix: classify our ancestry with the walker instead of
     # trusting the variable. The walk runs whenever the guard is set or
-    # HERDR_ENV marks a herdr-managed pane (herdr exports it in every
-    # pane shell).
-    # A herdr boundary hit (status 3) means this is a FRESH herdr pane:
+    # HERDR_ENV/TUIOS_ENV/REX_SESSION mark a herdr-, tuios-, or rex-managed
+    # pane (each exports its marker in every pane shell).
+    # A herdr/tuios/rex boundary hit (status 3) means this is a FRESH pane:
     # any termcmp higher in the ancestry wraps an outer terminal, so we
     # must launch our own proxy — exactly like a tmux pane would.
-    if [[ -n "${TERMCMP_ACTIVE:-}" || "${HERDR_ENV:-}" == "1" ]]; then
+    if [[ -n "${TERMCMP_ACTIVE:-}" || "${HERDR_ENV:-}" == "1" || "${TUIOS_ENV:-}" == "1" || -n "${REX_SESSION:-}" ]]; then
       # `|| status=$?` keeps a non-zero walk status from tripping `set -e`
       # in a shell that enables it before sourcing this file.
       local walk_status=0
@@ -102,7 +105,7 @@ __termcmp_should_proxy() {
         0) return 1 ;;  # A proxy already owns this lineage — never stack.
         2) return 1 ;;  # Uncertain: honoring the guard prevents stacking.
         3)
-          # Fresh herdr pane: drop any leaked guard and take over.
+          # Fresh herdr/tuios/rex pane: drop any leaked guard and take over.
           unset TERMCMP_ACTIVE
           if command -v termcmp >/dev/null 2>&1; then return 0; fi
           return 1 ;;

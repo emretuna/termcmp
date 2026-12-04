@@ -193,14 +193,22 @@ impl TermcmpProcess {
         // render path deterministically; Unknown terminals now also run (safe
         // profile) but would change the render-strategy assertions.
         cmd.env("TERM_PROGRAM", "ghostty");
-        // Strip multiplexer markers so the developer's ambient TMUX/HERDR_ENV
-        // cannot change detection. They matter twice over now: an unset
-        // `agent_tracking` resolves per topology (mirror inside a multiplexer,
-        // isolate on a direct terminal), and the markers still affect
-        // terminal detection (tmux client_termname query) and tmux setenv
-        // propagation. A test that wants the herdr branch opts back in with
-        // an explicit override, which lands last.
-        for marker in ["TMUX", "TMUX_PANE", "HERDR_ENV", "HERDR_PANE_ID"] {
+        // Strip multiplexer markers so the developer's ambient TMUX/HERDR_ENV/
+        // TUIOS_ENV/REX_SESSION cannot change detection. They matter twice
+        // over now: an unset `agent_tracking` resolves per topology (mirror
+        // inside a multiplexer, isolate on a direct terminal), and the markers
+        // still affect terminal detection (tmux client_termname query) and
+        // tmux setenv propagation. A test that wants the herdr, tuios, or rex
+        // branch opts back in with an explicit override, which lands last.
+        for marker in [
+            "TMUX",
+            "TMUX_PANE",
+            "HERDR_ENV",
+            "HERDR_PANE_ID",
+            "TUIOS_ENV",
+            "REX_SESSION",
+            "REX_BLOCK",
+        ] {
             cmd.env_remove(marker);
         }
         // Caller overrides land last so they beat every default above.

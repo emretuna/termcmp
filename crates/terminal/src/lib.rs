@@ -25,6 +25,11 @@ pub enum Terminal {
     /// frontend, shell-integration model, and env-var surface, so there
     /// is no capability-level difference to justify per-fork variants.
     VSCode,
+    /// Rex multiplexer client (`TERM_PROGRAM=rex`). Rex renders through its
+    /// own embedded terminal core (libghostty), so it is the renderer even
+    /// when outer-terminal env vars leaked into the server. Kept on the safe
+    /// rendering profile until Synchronized/OSC 133 are verified live.
+    Rex,
     Unknown(String),
 }
 
@@ -47,6 +52,7 @@ impl Terminal {
             "Terminal.app",
             "Zed",
             "VSCode",
+            "Rex",
         ]
     }
 }
@@ -64,6 +70,7 @@ impl fmt::Display for Terminal {
             Terminal::TerminalApp => write!(f, "Terminal.app"),
             Terminal::Zed => write!(f, "Zed"),
             Terminal::VSCode => write!(f, "VSCode"),
+            Terminal::Rex => write!(f, "Rex"),
             Terminal::Unknown(name) => write!(f, "{name}"),
         }
     }
@@ -111,6 +118,8 @@ pub enum Multiplexer {
     None,
     Tmux,
     Herdr,
+    Tuios,
+    Rex,
 }
 
 /// Terminal capabilities detected at startup.
@@ -139,8 +148,9 @@ impl TerminalProfile {
     pub fn multiplexer(&self) -> Multiplexer {
         self.multiplexer
     }
-    /// True inside tmux or herdr (any multiplexer). Used to auto-disable
-    /// session isolation, which cannot coexist with foreground pgrp mirroring.
+    /// True inside tmux, herdr, tuios, or rex (any multiplexer). Used to
+    /// auto-disable session isolation, which cannot coexist with foreground
+    /// pgrp mirroring.
     pub fn is_multiplexer(&self) -> bool {
         !matches!(self.multiplexer, Multiplexer::None)
     }
@@ -152,6 +162,14 @@ impl TerminalProfile {
             Multiplexer::None => base,
             Multiplexer::Tmux => format!("{base} (via tmux)"),
             Multiplexer::Herdr => format!("{base} (via herdr)"),
+            Multiplexer::Tuios => format!("{base} (via tuios)"),
+            Multiplexer::Rex => {
+                if matches!(self.terminal, Terminal::Rex) {
+                    base
+                } else {
+                    format!("{base} (via rex)")
+                }
+            }
         }
     }
 
@@ -164,6 +182,9 @@ impl TerminalProfile {
     /// env leaked (`GHOSTTY_RESOURCES_DIR`/`KITTY_WINDOW_ID`/etc.). Resolved
     /// like tmux, without a `herdr` termname query (herdr sets `TERM=dumb` in
     /// panes).
+    ///
+    /// tuios: `TUIOS_ENV=1` plus herdr-compat vars (`HERDR_ENV=1`, …), no
+    /// `TMUX`, leaked outer-terminal env. Resolved like herdr.
     pub fn detect() -> Self {
         let term_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
         let env_is_set = |key: &str| std::env::var(key).map(|v| !v.is_empty()).unwrap_or(false);
@@ -207,6 +228,18 @@ impl TerminalProfile {
         let in_herdr = std::env::var("HERDR_ENV")
             .map(|v| v == "1")
             .unwrap_or(false);
+        // tuios exports TUIOS_ENV=1 in every daemon-managed pane, alongside
+        // herdr-compat vars (HERDR_ENV=1, HERDR_PANE_ID, …) and the outer
+        // terminal's leaked env. It must win over in_herdr below. A hosted
+        // pane (TUIOS_PANE_HOSTED=1, no TUIOS_ENV) runs on another machine
+        // and is deliberately not detected here.
+        let in_tuios = std::env::var("TUIOS_ENV")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        // rex exports REX_SESSION (plus REX_BLOCK) in every block it opens. It
+        // renders via its own embedded core, so unlike herdr there is no outer
+        // terminal whose leaked env identifies the renderer.
+        let in_rex = env_is_set("REX_SESSION");
         let has_ghostty_res = env_is_existing_dir("GHOSTTY_RESOURCES_DIR");
         let has_iterm_session = env_is_set("ITERM_SESSION_ID");
         let has_kitty_window_id = env_is_set("KITTY_WINDOW_ID");
@@ -234,10 +267,18 @@ impl TerminalProfile {
             }
         }
 
+        // Precedence: tuios panes also export HERDR_ENV=1 (herdr compat), so
+        // tuios must be tested before herdr; tuios never sets TMUX, and
+        // TUIOS_ENV never leaks into real tmux/herdr panes, so tmux stays
+        // first.
         let multiplexer = if in_tmux {
             Multiplexer::Tmux
+        } else if in_tuios {
+            Multiplexer::Tuios
         } else if in_herdr {
             Multiplexer::Herdr
+        } else if in_rex {
+            Multiplexer::Rex
         } else {
             Multiplexer::None
         };
@@ -289,9 +330,16 @@ impl TerminalProfile {
             return Self::from_term_program(term_program, Multiplexer::None);
         }
 
-        // Inside a multiplexer (tmux or herdr): terminal info comes from the
-        // outer terminal's env vars that leak through. Check terminal-specific
-        // env vars before falling back to TERM_PROGRAM.
+        // Rex renders with its own embedded terminal core (libghostty): leaked
+        // outer-terminal env describes where the rex server was started from,
+        // not the renderer. Resolve directly.
+        if matches!(multiplexer, Multiplexer::Rex) {
+            return Self::new(Terminal::Rex, multiplexer);
+        }
+
+        // Inside a multiplexer (tmux, herdr, or tuios): terminal info comes
+        // from the outer terminal's env vars that leak through. Check
+        // terminal-specific env vars before falling back to TERM_PROGRAM.
         if has_ghostty_res {
             return Self::new(Terminal::Ghostty, multiplexer);
         }
@@ -329,6 +377,7 @@ impl TerminalProfile {
             "rio" => Terminal::Rio,
             "zed" => Terminal::Zed,
             "vscode" => Terminal::VSCode,
+            "rex" => Terminal::Rex,
             "" => Terminal::Unknown("unknown".into()),
             other => {
                 let sanitized: String = other
@@ -355,6 +404,13 @@ impl TerminalProfile {
             // Synchronized output but no native OSC 133 (Alacritty issue open since 2022)
             Terminal::Alacritty => (
                 RenderStrategy::Synchronized,
+                PromptDetection::ShellIntegration,
+            ),
+            // Rex embeds libghostty, so Synchronized + OSC 133 are plausible, but
+            // this change must not alter popup rendering: keep the exact profile
+            // Unknown("rex") gets today.
+            Terminal::Rex => (
+                RenderStrategy::PreRenderBuffer,
                 PromptDetection::ShellIntegration,
             ),
             // Legacy: no DECSET 2026, use pre-render buffer + shell integration
@@ -492,14 +548,15 @@ mod tests {
         assert!(Terminal::TerminalApp.is_known());
         assert!(Terminal::Zed.is_known());
         assert!(Terminal::VSCode.is_known());
+        assert!(Terminal::Rex.is_known());
         assert!(!Terminal::Unknown("foot".into()).is_known());
         assert!(!Terminal::Unknown("unknown".into()).is_known());
     }
 
     #[test]
     fn test_supported_terminals_count() {
-        // 10 supported terminals: Ghostty, Otty, Kitty, WezTerm, Alacritty, Rio, iTerm2, Terminal.app, Zed, VSCode
-        assert_eq!(Terminal::supported_terminals().len(), 10);
+        // 11 supported terminals: Ghostty, Otty, Kitty, WezTerm, Alacritty, Rio, iTerm2, Terminal.app, Zed, VSCode, Rex
+        assert_eq!(Terminal::supported_terminals().len(), 11);
     }
     #[test]
     fn test_terminal_from_termname() {
@@ -532,6 +589,7 @@ mod tests {
                 "Terminal.app",
                 "Zed",
                 "VSCode",
+                "Rex",
             ]
         );
     }
@@ -669,6 +727,7 @@ mod tests {
         assert_eq!(Terminal::TerminalApp.to_string(), "Terminal.app");
         assert_eq!(Terminal::Zed.to_string(), "Zed");
         assert_eq!(Terminal::VSCode.to_string(), "VSCode");
+        assert_eq!(Terminal::Rex.to_string(), "Rex");
         assert_eq!(Terminal::Unknown("foo".into()).to_string(), "foo");
     }
 
@@ -688,6 +747,8 @@ mod tests {
         assert_eq!(profile.display_name(), "Ghostty (via tmux)");
         let profile = TerminalProfile::new(Terminal::Ghostty, Multiplexer::Herdr);
         assert_eq!(profile.display_name(), "Ghostty (via herdr)");
+        let profile = TerminalProfile::new(Terminal::Ghostty, Multiplexer::Tuios);
+        assert_eq!(profile.display_name(), "Ghostty (via tuios)");
         let profile = TerminalProfile::new(Terminal::ITerm2, Multiplexer::None);
         assert_eq!(profile.display_name(), "iTerm2");
     }
@@ -1416,6 +1477,121 @@ mod tests {
     }
 
     #[test]
+    fn test_detect_ghostty_via_tuios() {
+        // tuios leaks the outer terminal's env unchanged, so TERM_PROGRAM and
+        // GHOSTTY_RESOURCES_DIR identify the renderer exactly like under herdr.
+        let p = detect(
+            "ghostty",
+            Multiplexer::Tuios,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(*p.terminal(), Terminal::Ghostty);
+        assert_eq!(p.multiplexer(), Multiplexer::Tuios);
+        assert_eq!(p.display_name(), "Ghostty (via tuios)");
+    }
+
+    #[test]
+    fn test_detect_kitty_via_tuios() {
+        let p = detect(
+            "ghostty",
+            Multiplexer::Tuios,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(*p.terminal(), Terminal::Kitty);
+        assert_eq!(p.multiplexer(), Multiplexer::Tuios);
+    }
+
+    #[test]
+    fn test_detect_tuios_without_leaked_env_is_unknown() {
+        let p = detect(
+            "tuios",
+            Multiplexer::Tuios,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(*p.terminal(), Terminal::Unknown("tuios".into()));
+    }
+
+    #[test]
+    fn test_detect_rex_block() {
+        // A rex block resolves to Terminal::Rex directly: rex renders with
+        // its own embedded core, so there is no outer terminal to infer.
+        let p = detect(
+            "rex",
+            Multiplexer::Rex,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(*p.terminal(), Terminal::Rex);
+        assert_eq!(p.multiplexer(), Multiplexer::Rex);
+        assert!(p.is_multiplexer());
+        assert_eq!(p.render_strategy(), RenderStrategy::PreRenderBuffer);
+        assert_eq!(p.prompt_detection(), PromptDetection::ShellIntegration);
+        assert_eq!(p.display_name(), "Rex");
+    }
+
+    #[test]
+    fn test_detect_rex_ignores_leaked_env() {
+        // Leaked GHOSTTY_RESOURCES_DIR describes the terminal the rex server
+        // was started from, not the renderer — it must not win.
+        let p = detect(
+            "rex",
+            Multiplexer::Rex,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(*p.terminal(), Terminal::Rex);
+        assert_eq!(p.multiplexer(), Multiplexer::Rex);
+    }
+
+    #[test]
+    fn test_detect_tmux_inside_rex() {
+        // tmux server started from a rex block: tmux keeps precedence, and
+        // TERM_PROGRAM=rex (leaked from the block) identifies the renderer.
+        let p = detect(
+            "rex",
+            Multiplexer::Tmux,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(*p.terminal(), Terminal::Rex);
+        assert_eq!(p.multiplexer(), Multiplexer::Tmux);
+        assert_eq!(p.display_name(), "Rex (via tmux)");
+    }
+
+    #[test]
     fn test_is_multiplexer() {
         assert!(!TerminalProfile::for_ghostty().is_multiplexer());
         let herdr = detect(
@@ -1430,6 +1606,18 @@ mod tests {
             false,
         );
         assert!(herdr.is_multiplexer());
+        let tuios = detect(
+            "ghostty",
+            Multiplexer::Tuios,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(tuios.is_multiplexer());
         let tmux = detect(
             "",
             Multiplexer::Tmux,
@@ -1442,6 +1630,18 @@ mod tests {
             false,
         );
         assert!(tmux.is_multiplexer());
+        let rex = detect(
+            "rex",
+            Multiplexer::Rex,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(rex.is_multiplexer());
     }
 
     // -- Test constructors --

@@ -1,7 +1,8 @@
 # Termcmp — terminal init (sourced near the top of config.fish)
 # Exec's termcmp as a PTY proxy in any terminal with a real TTY; unknown
 # terminals run with the safe rendering profile.
-# herdr-managed panes are recognized and each launches its own proxy.
+# herdr-, rex-, and tuios-managed panes are recognized and each launches
+# its own proxy.
 
 # Walk PPID ancestry looking for a termcmp proxy process. Returns:
 #   0 — proxy found (an ancestor is termcmp)
@@ -9,9 +10,9 @@
 #   2 — inconclusive (ps failure, disappeared PID, pathological depth);
 #       callers treat this as "uncertain" and take the safe path (honor
 #       the guard)
-#   3 — a herdr server was hit first: this shell is a fresh herdr pane,
-#       and any termcmp higher in the ancestry belongs to an OUTER
-#       terminal wrapping herdr, not to this pane
+#   3 — a herdr, rex, or tuios server was hit first: this shell is a fresh
+#       herdr/rex/tuios pane, and any termcmp higher in the ancestry
+#       belongs to an OUTER terminal wrapping the multiplexer, not to this pane
 function _termcmp_ancestor_is_proxy
     # fish has no $PPID; resolve our parent via ps.
     if not set -q fish_pid
@@ -29,14 +30,20 @@ function _termcmp_ancestor_is_proxy
         end
         # Strip directory prefix and leading '-' (login shells), then
         # match basename starting with "termcmp" (macOS ps -o comm=
-        # returns the launch path). A herdr server ancestor marks a
-        # fresh herdr pane: return before any higher termcmp is seen.
+        # returns the launch path). A herdr, rex, or tuios server ancestor
+        # marks a fresh pane: return before any higher termcmp is seen.
         set -l base (string replace -r '.*/' '' -- $comm)
         set base (string replace -r '^-' '' -- $base)
         if string match -q -- 'termcmp*' $base
             return 0
         end
         if string match -q -- 'herdr*' $base
+            return 3
+        end
+        if string match -q -- 'rex*' $base
+            return 3
+        end
+        if string match -q -- 'tuios*' $base
             return 3
         end
         set pid (ps -o ppid= -p "$pid" 2>/dev/null | string trim)
@@ -105,12 +112,13 @@ function __termcmp_should_proxy
         # termcmp-managed shell, TERMCMP_ACTIVE=1 leaks into
         # VSCode's integrated fish and would incorrectly disable the proxy there.
         # Fix: classify our ancestry with the walker instead of trusting the
-        # variable. The walk runs whenever the guard is set or HERDR_ENV marks
-        # a herdr-managed pane (herdr exports it in every pane shell).
-        # A herdr boundary hit (status 3) means this is a FRESH herdr pane:
+        # variable. The walk runs whenever the guard is set or HERDR_ENV/
+        # TUIOS_ENV/REX_SESSION mark a herdr-, tuios-, or rex-managed pane
+        # (each exports its marker in every pane shell).
+        # A herdr/tuios/rex boundary hit (status 3) means this is a FRESH pane:
         # any termcmp higher in the ancestry wraps an outer terminal, so we
         # must launch our own proxy — exactly like a tmux pane would.
-        if set -q TERMCMP_ACTIVE; or test "$HERDR_ENV" = "1"
+        if set -q TERMCMP_ACTIVE; or test "$HERDR_ENV" = "1"; or test "$TUIOS_ENV" = "1"; or test -n "$REX_SESSION"
             _termcmp_ancestor_is_proxy
             switch $status
                 case 0
@@ -120,7 +128,7 @@ function __termcmp_should_proxy
                     # Uncertain: honoring the guard prevents recursive stacking.
                     return 1
                 case 3
-                    # Fresh herdr pane: drop any leaked guard and take over.
+                    # Fresh herdr/tuios/rex pane: drop any leaked guard and take over.
                     set -e TERMCMP_ACTIVE
                     if command -q termcmp
                         return 0

@@ -14,7 +14,7 @@ Implication for contributors: when adding input handling or rendering, first ans
 
 ## 2. Pass keypresses through; don't own them
 
-Termcmp runs as a PTY proxy between the terminal and the shell. Other TUIs and multiplexers — tmux, wezterm, zellij, herdr, screen — also sit in or next to this stream and need to see the same bytes.
+Termcmp runs as a PTY proxy between the terminal and the shell. Other TUIs and multiplexers — tmux, wezterm, zellij, herdr, tuios, screen — also sit in or next to this stream and need to see the same bytes.
 
 - **Act on the fewest keys.** Only interception keys (Tab, arrows, Escape, Enter) may be consumed, and only while the popup is visible. Everything else is forwarded untouched.
 - **Never swallow input speculatively.** If Termcmp doesn't consume a key, it must reach the shell (or the multiplexer below) byte-for-byte, in order.
@@ -81,6 +81,6 @@ Herdr and the tmux plugin workmux inspect running agents and their status by obs
 - **Don't flood the stream.** Spurious rendering churn or marker traffic can make status detection noisy or wrong. Emit only what is necessary.
 - **Leave their data alone.** Don't consume, strip, or rewrite escape sequences or markers that those tools need to do their job.
 
-Session topology resolves per terminal: inside tmux/herdr/workmux the default mirrors the foreground process group, so `pane_current_command`-style observation sees the running agent; on a direct terminal it isolates the inner shell (own session + controlling terminal), which is what makes `/dev/tty` password readers and job control work there. Set `[experimental] agent_tracking = false` to force isolation everywhere (the price being that multiplexer observation sees `termcmp`), or `true` to force mirroring everywhere (accepting `/dev/tty` prompt contention). The legacy `session_isolation = false` is an alias for `agent_tracking = true` and `session_isolation = true` for `agent_tracking = false`; `agent_tracking` wins when both are set.
+Session topology resolves per terminal: inside tmux/herdr/tuios/workmux the default mirrors the foreground process group, so `pane_current_command`-style observation sees the running agent; on a direct terminal it isolates the inner shell (own session + controlling terminal), which is what makes `/dev/tty` password readers and job control work there. Set `[experimental] agent_tracking = false` to force isolation everywhere (the price being that multiplexer observation sees `termcmp`), or `true` to force mirroring everywhere (accepting `/dev/tty` prompt contention). The legacy `session_isolation = false` is an alias for `agent_tracking = true` and `session_isolation = true` for `agent_tracking = false`; `agent_tracking` wins when both are set.
 
 Implication for contributors: before adding output or markers, ask "will herdr or workmux misread this as an agent state change?" If it might, redesign the signaling.

@@ -60,7 +60,7 @@ pub struct TermcmpProviders {
 
 /// Experimental knobs. `agent_tracking` selects foreground-process-group
 /// mirroring for multiplexer agent tracking; unset resolves per topology —
-/// mirror inside tmux/herdr/workmux, isolate on direct terminals so
+/// mirror inside tmux/herdr/tuios/rex/workmux, isolate on direct terminals so
 /// `/dev/tty` password prompts and job control work there.
 /// `session_isolation` is a legacy inverted alias.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -68,8 +68,8 @@ pub struct TermcmpProviders {
 pub struct ExperimentalConfig {
     pub multi_terminal: bool,
     /// Foreground-process-group mirroring for multiplexer agent tracking
-    /// (tmux pane_current_command, herdr foreground_process_group_id,
-    /// workmux). Unset (default) resolves per topology: mirror inside a
+    /// (tmux pane_current_command, herdr/tuios foreground_process_group_id,
+    /// rex process.foreground, workmux). Unset (default) resolves per topology: mirror inside a
     /// multiplexer so agent discovery sees the running agent, isolate on a
     /// direct terminal so /dev/tty password prompts and job control work.
     /// `true` mirrors everywhere; `false` isolates everywhere. Mirroring

@@ -131,13 +131,15 @@ assert_line "exactly one binding after 3x source" 'BIND_COUNT=1'
 echo "--- Legacy framing ---"
 assert_line "no 7770 bindings" 'LEGACY=0'
 
-echo "--- Init guard (herdr-aware proxy decision) ---"
+echo "--- Init guard (herdr/tuios-aware proxy decision) ---"
 
 # The guard cases run in a dedicated sub-fish so the canned ps stub and
 # case environment cannot leak into the sections above. Fake process
 # table: self = this fish (queried via its real $fish_pid), 100 = herdr
-# server, 90 = termcmp proxy, 1 = launchd. A fake `termcmp` is prepended
-# to PATH so `command -q termcmp` succeeds without installing the binary.
+# server, 101 = rex server, 102 = tuios daemon, 90 = termcmp proxy,
+# 1 = launchd. A fake
+# `termcmp` is prepended to PATH so `command -q termcmp` succeeds without
+# installing the binary.
 GUARD_SCRIPT="$(mktemp)"
 GUARD_FAKE_BIN="$(mktemp -d)"
 printf '#!/bin/sh\nexit 0\n' > "${GUARD_FAKE_BIN}/termcmp"
@@ -161,6 +163,10 @@ function ps
             switch "\$argv[-1]"
                 case 100
                     echo 90
+                case 101
+                    echo 90
+                case 102
+                    echo 90
                 case 90
                     echo 1
                 case '*'
@@ -169,6 +175,10 @@ function ps
                     switch "\$CASE"
                         case herdr
                             echo 100
+                        case rex rex-env
+                            echo 101
+                        case tuios tuios-env
+                            echo 102
                         case stack tmux-direct
                             echo 90
                         case '*'
@@ -179,6 +189,10 @@ function ps
             switch "\$argv[-1]"
                 case 100
                     echo /Applications/herdr.app/Contents/MacOS/herdr
+                case 101
+                    echo /Applications/Rex Server.app/Contents/MacOS/rex
+                case 102
+                    echo /usr/local/bin/tuios
                 case 90
                     echo /usr/local/bin/termcmp
                 case '*'
@@ -195,6 +209,9 @@ function expect --argument-names cname
     set -e TMUX
     set -e TERMCMP_PANE
     set -e TERM_PROGRAM
+    set -e REX_SESSION
+    set -e REX_BLOCK
+    set -e TUIOS_ENV
     set -gx TERM xterm-256color
     switch \$cname
         case herdr
@@ -209,6 +226,23 @@ function expect --argument-names cname
             # herdr panes inherit the outer terminal's environment.
             set -gx HERDR_ENV 1
             set -gx TERM_PROGRAM ghostty
+        case rex
+            # Scenarios 1+2: leaked guard var; rex server above us with an
+            # unrelated outer termcmp above it in the ancestry.
+            set -gx TERMCMP_ACTIVE 1
+        case rex-env
+            # Fresh rex pane: REX_SESSION alone must trigger the walk.
+            set -gx REX_SESSION session:test
+            set -gx TERM_PROGRAM ghostty
+        case tuios
+            # Scenarios 1+2: leaked guard var; tuios daemon above us with an
+            # unrelated outer termcmp above it in the ancestry.
+            set -gx TERMCMP_ACTIVE 1
+        case tuios-env
+            # tuios panes export TUIOS_ENV=1 plus herdr-compat HERDR_ENV=1.
+            set -gx TUIOS_ENV 1
+            set -gx HERDR_ENV 1
+            set -gx TERM_PROGRAM ghostty
         case leak
             set -gx TERMCMP_ACTIVE 1
             set -gx TERM_PROGRAM ghostty
@@ -221,13 +255,13 @@ function expect --argument-names cname
             set -gx GHOSTTY_RESOURCES_DIR /fake
             set -gx TMUX /tmp/tmux-0,default,999
         case unknown-terminal
-            set -gx TERM_PROGRAM rex
+            set -gx TERM_PROGRAM foot
         case dumb
             set -gx TERM dumb
             set -gx TERM_PROGRAM ghostty
         case tmux-unknown
             set -gx TMUX /tmp/tmux-0,default,999
-            set -gx TERM_PROGRAM rex
+            set -gx TERM_PROGRAM foot
     end
     __termcmp_should_proxy
     set -l st \$status
@@ -242,6 +276,10 @@ expect herdr
 expect stack
 expect leak
 expect herdr-env
+expect rex
+expect rex-env
+expect tuios
+expect tuios-env
 expect psfail
 expect tmux-direct
 expect tmux-fresh
@@ -266,6 +304,10 @@ assert_guard_line "guard: herdr boundary launches own proxy (scenarios 1+2)" 'GU
 assert_guard_line "guard: no stacking under inherited guard var" 'GUARD_stack=1 VAR=set'
 assert_guard_line "guard: leaked var dropped, proxy still launched" 'GUARD_leak=0 VAR=unset'
 assert_guard_line "guard: HERDR_ENV fallback launches proxy" 'GUARD_herdr-env=0 VAR=unset'
+assert_guard_line "guard: rex boundary launches own proxy (scenarios 1+2)" 'GUARD_rex=0 VAR=unset'
+assert_guard_line "guard: REX_SESSION fallback launches proxy" 'GUARD_rex-env=0 VAR=unset'
+assert_guard_line "guard: tuios boundary launches own proxy (scenarios 1+2)" 'GUARD_tuios=0 VAR=unset'
+assert_guard_line "guard: TUIOS_ENV fallback launches proxy" 'GUARD_tuios-env=0 VAR=unset'
 assert_guard_line "guard: inconclusive walk honors guard" 'GUARD_psfail=1 VAR=set'
 assert_guard_line "guard: tmux direct child of proxy skips" 'GUARD_tmux-direct=1 VAR=unset'
 assert_guard_line "guard: fresh tmux pane launches proxy" 'GUARD_tmux-fresh=0 VAR=set'

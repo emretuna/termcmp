@@ -363,6 +363,70 @@ fn test_herdr_default_config_mirrors_inner_shell() {
     );
 }
 
+/// Unset experimental config on a **direct** spawn (no tmux) inside tuios
+/// must resolve to the mirror topology: tuios answers herdr's pane-observer
+/// socket API including `foreground_process_group_id`, so it observes panes
+/// through the kernel foreground pgrp exactly like herdr and the unset
+/// default has to mirror there too.
+///
+/// The env is tuios's real pane shape: `TUIOS_ENV=1` plus the herdr-compat
+/// `HERDR_ENV=1` it also exports, with no `TMUX`. `TUIOS_ENV` must win the
+/// precedence over the co-present `HERDR_ENV`. Same structural ctty probe
+/// as the herdr test: isolation gives the inner shell its own session on
+/// the inner PTY slave, while the mirror keeps it on termcmp's outer tty —
+/// the terminal whose foreground pgrp tuios reads. `TERM_PROGRAM` stays the
+/// harness's pinned `ghostty`, the leaked outer-terminal shape tuios
+/// produces.
+#[test]
+fn test_tuios_default_config_mirrors_inner_shell() {
+    let config = unset_experimental_config();
+    let mut proc = harness::TermcmpProcess::spawn_with_config(
+        &config,
+        &[("TUIOS_ENV", "1"), ("HERDR_ENV", "1")],
+        &[],
+    );
+
+    // `printf` splits the marker so the echoed command line does not contain
+    // `CTTYPAIR ` — only the executed output does.
+    proc.send_line("printf 'CTTY%s\\n' \"PAIR $$ $(ps -o tty= -p $$)\"");
+    proc.expect_output("CTTYPAIR ");
+
+    let snapshot = proc.output_snapshot();
+    let text = String::from_utf8_lossy(&snapshot).into_owned();
+    let tail = text
+        .split("CTTYPAIR ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no CTTYPAIR output after the marker: {text}"));
+    let mut fields = tail.split_whitespace();
+    let shell_pid: i32 = fields
+        .next()
+        .expect("CTTYPAIR output must carry the shell pid")
+        .parse()
+        .unwrap_or_else(|e| panic!("shell pid must be numeric ({e}); tail: {tail:?}"));
+    let shell_tty = fields
+        .next()
+        .expect("CTTYPAIR output must carry the shell's controlling terminal")
+        .to_string();
+
+    let termcmp_pid = proc.child_pid().expect("termcmp must expose its pid");
+    let termcmp_tty =
+        tty_name_of(termcmp_pid).expect("`ps -o tty=` must resolve termcmp's controlling tty");
+
+    assert_eq!(
+        shell_tty, termcmp_tty,
+        "unset config inside tuios must mirror, but the inner shell (pid {shell_pid}) sits on \
+         a different controlling terminal: shell tty {shell_tty:?}, termcmp (pid {termcmp_pid}) \
+         tty {termcmp_tty:?}. Isolation re-points the shell at the inner PTY slave; the mirror \
+         keeps the outer tty so tuios can read its foreground pgrp."
+    );
+
+    let code = proc.exit_with_code(0);
+    assert_eq!(
+        code, 0,
+        "expected clean exit after the topology probe, got {code}"
+    );
+}
+
 /// Test job control round-trip: suspend, background, foreground, interrupt
 #[test]
 fn test_job_control_round_trip() {

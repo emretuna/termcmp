@@ -2,10 +2,11 @@
 //!
 //! The supervisor watches the shell's process tree and mirrors the foreground
 //! job's pgrp onto the outer tty so that kernel-anchored detectors (tmux
-//! `pane_current_command`, herdr `foreground_process_group_id`) see the
+//! `pane_current_command`, herdr/tuios `foreground_process_group_id`, rex block
+//! `process.foreground`) see the
 //! actual foreground command instead of `termcmp`.
 //!
-//! Mirroring is active by default inside multiplexers (tmux, herdr, workmux):
+//! Mirroring is active by default inside multiplexers (tmux, herdr, tuios, rex, workmux):
 //! with `[experimental] agent_tracking` unset, the topology is chosen per
 //! terminal — mirror in a multiplexer so agent discovery sees the running
 //! job, isolate on a direct terminal. Explicit `agent_tracking = true` forces

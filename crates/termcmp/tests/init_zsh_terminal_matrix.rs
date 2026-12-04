@@ -118,3 +118,33 @@ fn init_zsh_recognises_herdr_panes() {
         "init.zsh must stop the ancestor walk at a herdr process"
     );
 }
+
+#[test]
+fn init_zsh_recognises_tuios_panes() {
+    // Same sync invariant for tuios: `Multiplexer::Tuios` (terminal crate)
+    // and the shell-side tuios boundary/trigger must not drift apart.
+    let src = init_zsh_text();
+    assert!(
+        src.contains("TUIOS_ENV"),
+        "init.zsh must gate tuios panes via TUIOS_ENV"
+    );
+    assert!(
+        src.contains("== \"tuios\""),
+        "init.zsh must stop the ancestor walk at a tuios process"
+    );
+}
+
+#[test]
+fn init_zsh_recognises_rex_panes() {
+    // Same sync invariant for rex: `Multiplexer::Rex` (terminal crate) and
+    // the shell-side rex boundary/trigger must not drift apart.
+    let src = init_zsh_text();
+    assert!(
+        src.contains("REX_SESSION"),
+        "init.zsh must gate rex panes via REX_SESSION"
+    );
+    assert!(
+        src.contains("== \"rex\""),
+        "init.zsh must stop the ancestor walk at a rex process"
+    );
+}
