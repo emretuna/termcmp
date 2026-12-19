@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, Notify};
 
 use crate::dynamic_result::{DynamicResult, ProviderTag};
 use crate::feedback::AsyncFeedback;
-use crate::input::KeyEvent;
+use crate::input::{KeyEvent, KeyInput};
 use crate::predict::BufferModel;
 
 /// Resolved keybindings — each action maps to a concrete `KeyEvent`.
@@ -64,6 +64,10 @@ pub enum KeyOutcome {
     /// accept_and_enter key was used (run + newline), `false` when the
     /// accept key was used (fill only). The proxy injects the command.
     ProviderAction { command: String, execute: bool },
+    /// The trigger key was pressed at the shell prompt. The proxy asks the
+    /// debounce loop to run a suggestion pass off the input path; no bytes
+    /// are forwarded.
+    TriggerRequested,
 }
 
 impl KeyOutcome {
@@ -72,7 +76,7 @@ impl KeyOutcome {
         match self {
             KeyOutcome::Forward(b) => b,
             KeyOutcome::AskAiAccept => &[],
-            KeyOutcome::ProviderAction { .. } => &[],
+            KeyOutcome::ProviderAction { .. } | KeyOutcome::TriggerRequested => &[],
         }
     }
 }
@@ -282,25 +286,41 @@ fn inner_secure_input(fd: std::os::fd::RawFd) -> bool {
 ///
 /// The alternate-screen check is defense in depth: a well-behaved TUI enters
 /// the alt screen, but some Bun/Ink/omp apps don't, so `in_prompt` is the
-/// primary gate. The `blocklist` is checked against the foreground process
-/// name on `fg_tty_fd`'s tty (fd 0 when `None`) to suppress Go TUI apps that
-/// don't use alt screen.
+/// primary gate. `secure_tty_fd` is polled for kernel secure input (echo off +
+/// canonical). The foreground pgrp of `fg_tty_fd` (fd 0 when `None`) names the
+/// running command: when it is a job other than `shell_pgid`, the shell prompt
+/// is not in control (the parser's `in_prompt` flag can be stale), so the popup
+/// is suppressed. The `blocklist` then suppresses known TUIs that keep the
+/// prompt flag set.
 fn popup_eligible(
     in_prompt: bool,
     in_alt_screen: bool,
     in_secure_input: bool,
     blocklist: &[&str],
+    secure_tty_fd: Option<std::os::fd::RawFd>,
     fg_tty_fd: Option<std::os::fd::RawFd>,
+    shell_pgid: Option<libc::pid_t>,
 ) -> bool {
     if !in_prompt || in_alt_screen || in_secure_input {
         return false;
     }
     // Kernel poll backstops the published flag: it is stale while ECHO is off
     // (no stdout reads to republish it), which is precisely the password-prompt
-    // window. `fg_tty_fd` is the inner PTY master under isolation.
-    if let Some(fd) = fg_tty_fd {
+    // window.
+    if let Some(fd) = secure_tty_fd {
         if inner_secure_input(fd) {
             return false;
+        }
+    }
+    // A foreground job owns the tty: this is not the shell prompt, even when
+    // the parser has not seen the prompt→command transition yet. `fg <= 0`
+    // means unknown (ENOTTY on a sessionless slave) — fall through.
+    let fg_pgid = unsafe { libc::tcgetpgrp(fg_tty_fd.unwrap_or(0)) };
+    if fg_pgid > 0 {
+        if let Some(shell_pgid) = shell_pgid {
+            if fg_pgid != shell_pgid {
+                return false;
+            }
         }
     }
     // Check if foreground process is in blocklist
@@ -548,6 +568,85 @@ pub enum TriggerPrepared {
     },
 }
 
+/// Snapshot taken under the handler lock before any (expensive) sync
+/// suggestion work. Everything [`compute_trigger`] needs is owned here so the
+/// compute step can run on the blocking pool with no locks held.
+#[derive(Clone)]
+pub struct TriggerJob {
+    generation: u64,
+    fingerprint: TriggerFingerprint,
+    ctx: buffer::CommandContext,
+    cwd: PathBuf,
+    buffer: String,
+    cursor: usize,
+    shell_env: Option<HashMap<String, String>>,
+    cursor_row: u16,
+    cursor_col: u16,
+    screen_rows: u16,
+    screen_cols: u16,
+    providers: Vec<Arc<dyn AsyncProvider>>,
+    engine: Arc<SuggestionEngine>,
+    ask_ai_active: bool,
+}
+
+/// Lock-free output of [`compute_trigger`], applied by
+/// [`InputHandler::finish_trigger`].
+pub struct ComputedTrigger {
+    sync_suggestions: Vec<Suggestion>,
+    #[allow(dead_code)] // diagnostic: zoxide context already folds into spawn_async
+    zoxide_only: bool,
+    spawn_async: bool,
+}
+
+/// Output of [`InputHandler::begin_trigger`]: bytes to enqueue now (popup
+/// dismissal) and an optional job to compute off-lock.
+pub struct TriggerBegin {
+    pub job: Option<TriggerJob>,
+    pub render: Vec<u8>,
+}
+
+/// Run the synchronous suggestion pass with no locks held.
+///
+/// Called on the blocking pool with the snapshot from
+/// [`InputHandler::begin_trigger`].
+pub fn compute_trigger(job: &TriggerJob) -> ComputedTrigger {
+    let sync_result =
+        job.engine
+            .suggest_sync_with_env(&job.ctx, &job.cwd, &job.buffer, job.shell_env.as_ref());
+    // Ask AI: guarantee the sentinel so the popup shows even with zero sync
+    // matches; pin_ask_ai keeps it at index 0 after ranking.
+    let sync_result = match sync_result {
+        Ok(mut r) if job.ask_ai_active => {
+            if !r
+                .suggestions
+                .iter()
+                .any(|s| s.kind == suggest::SuggestionKind::AskAi)
+            {
+                r.suggestions.push(InputHandler::ask_ai_sentinel());
+            }
+            Ok(r)
+        }
+        other => other,
+    };
+    let sync_suggestions = match sync_result {
+        Ok(r) => r.suggestions,
+        Err(e) => {
+            tracing::debug!("suggest_sync failed: {e}");
+            Vec::new()
+        }
+    };
+    // Zoxide context (`z`/`zi`): the sync pool is already exactly zoxide +
+    // history. Shell/LLM generators would only crowd those rows out.
+    let zoxide_only = job.engine.is_zoxide_context(&job.ctx);
+    let spawn_async = !job.providers.is_empty() && !zoxide_only;
+    tracing::trace!(zoxide_only, spawn_async, "trigger computed off-lock");
+    ComputedTrigger {
+        sync_suggestions,
+        zoxide_only,
+        spawn_async,
+    }
+}
+
 pub struct InputHandler {
     engine: Arc<SuggestionEngine>,
     overlay: OverlayState,
@@ -712,6 +811,15 @@ pub struct InputHandler {
     /// inner PTY master, whose fg pgrp is the running command while fd 0's
     /// fg pgrp is the proxy itself.
     inner_tty_fd: Option<std::os::fd::RawFd>,
+    /// Tty fd whose foreground process group names the running command for
+    /// popup eligibility. `None` → fd 0 (the outer tty), correct under the
+    /// opt-in mirror topology where `ForegroundMirror` points the outer tty at
+    /// inner jobs. Under the default isolation the proxy passes the inner PTY
+    /// master.
+    foreground_tty_fd: Option<std::os::fd::RawFd>,
+    /// Process group of the inner shell. When set, a foreground pgrp that is
+    /// not the shell means a job owns the tty and the popup must not open.
+    shell_pgid: Option<libc::pid_t>,
 }
 
 impl InputHandler {
@@ -772,6 +880,8 @@ impl InputHandler {
             mode_flash: None,
             tui_process_blocklist: Vec::new(),
             inner_tty_fd: None,
+            foreground_tty_fd: None,
+            shell_pgid: None,
         })
     }
 
@@ -780,6 +890,19 @@ impl InputHandler {
     /// topology; under session isolation pass the inner PTY master.
     pub fn with_inner_tty_fd(mut self, fd: std::os::fd::RawFd) -> Self {
         self.inner_tty_fd = Some(fd);
+        self
+    }
+
+    /// Configure the tty whose foreground pgrp names the running command and
+    /// the inner shell's pgrp for the "is this still the prompt?" check.
+    /// `fd = None` means fd 0 (outer tty), the mirror topology.
+    pub fn with_foreground_tty_fd(
+        mut self,
+        fd: Option<std::os::fd::RawFd>,
+        shell_pgid: Option<libc::pid_t>,
+    ) -> Self {
+        self.foreground_tty_fd = fd;
+        self.shell_pgid = shell_pgid;
         self
     }
 
@@ -825,6 +948,34 @@ impl InputHandler {
         out.extend_from_slice(DEFAULT_TUI_BLOCKLIST);
         out.extend(self.tui_process_blocklist.iter().map(|s| s.as_str()));
         out
+    }
+
+    /// Current popup eligibility, read under one parser lock.
+    ///
+    /// Combines the parser's prompt/alt/secure flags with the kernel checks in
+    /// [`popup_eligible`]: secure input on the inner tty, the foreground pgrp
+    /// on [`Self::foreground_tty_fd`], and the TUI blocklist. Every trigger,
+    /// merge, and hidden-key path must consult this instead of trusting the
+    /// parser's `in_prompt` flag alone.
+    fn popup_eligible_now(&self, parser: &Arc<Mutex<TerminalParser>>) -> bool {
+        let (in_alt, at_prompt, in_secure) = match parser.lock() {
+            Ok(p) => (
+                p.state().in_alt_screen(),
+                p.state().in_prompt(),
+                p.state().in_secure_input(),
+            ),
+            Err(_) => (false, false, false),
+        };
+        let blocklist = self.effective_tui_blocklist();
+        popup_eligible(
+            at_prompt,
+            in_alt,
+            in_secure,
+            &blocklist,
+            self.inner_tty_fd,
+            self.foreground_tty_fd,
+            self.shell_pgid,
+        )
     }
 
     pub fn with_async_provider(mut self, provider: Arc<dyn AsyncProvider>) -> Self {
@@ -1557,17 +1708,30 @@ impl InputHandler {
     /// Process a single key event. Returns a `KeyOutcome`: bytes to forward
     /// to the PTY (`Forward`, empty if the key was intercepted by the popup),
     /// or `AskAiAccept` when the user accepted the on-demand "Ask AI" item.
+    pub fn process_key_input(
+        &mut self,
+        input: &KeyInput,
+        parser: &Arc<Mutex<TerminalParser>>,
+        stdout: &mut dyn Write,
+    ) -> KeyOutcome {
+        if self.visible {
+            self.process_key_visible(input, parser, stdout)
+        } else {
+            self.process_key_hidden(input, parser, stdout)
+        }
+    }
+
+    /// Test-only convenience: route a bare key event as a [`KeyInput`] with
+    /// its canonical legacy bytes. Production always forwards the original
+    /// bytes via [`Self::process_key_input`].
+    #[cfg(test)]
     pub fn process_key(
         &mut self,
         key: &KeyEvent,
         parser: &Arc<Mutex<TerminalParser>>,
         stdout: &mut dyn Write,
     ) -> KeyOutcome {
-        if self.visible {
-            self.process_key_visible(key, parser, stdout)
-        } else {
-            self.process_key_hidden(key, parser, stdout)
-        }
+        self.process_key_input(&KeyInput::from_event(key.clone()), parser, stdout)
     }
 
     /// Apply a keystroke to the local buffer model and push the result into
@@ -1618,10 +1782,11 @@ impl InputHandler {
 
     fn process_key_visible(
         &mut self,
-        key: &KeyEvent,
+        input: &KeyInput,
         parser: &Arc<Mutex<TerminalParser>>,
         stdout: &mut dyn Write,
     ) -> KeyOutcome {
+        let key = &input.event;
         // The toggle_match_mode key is a termcmp-internal action that must NOT
         // touch the keystroke buffer model. Check it before
         // maybe_apply_input_model, which would classify Ctrl('r') (the default
@@ -1670,7 +1835,7 @@ impl InputHandler {
             }
             if self.effective_selected().is_none() {
                 self.dismiss(stdout);
-                return KeyOutcome::Forward(key_to_bytes(key));
+                return KeyOutcome::Forward(input.raw.clone());
             }
             return KeyOutcome::Forward(self.accept_with_chaining(parser, stdout));
         }
@@ -1747,10 +1912,10 @@ impl InputHandler {
         match key {
             KeyEvent::ArrowLeft | KeyEvent::ArrowRight => {
                 self.dismiss(stdout);
-                KeyOutcome::Forward(key_to_bytes(key))
+                KeyOutcome::Forward(input.raw.clone())
             }
             KeyEvent::Printable(_) | KeyEvent::Backspace => {
-                let forward = key_to_bytes(key);
+                let forward = input.raw.clone();
                 // Keep the popup visible and re-filter it in place once the shell
                 // updates the command buffer.
                 self.trigger_requested = true;
@@ -1758,7 +1923,7 @@ impl InputHandler {
             }
             _ => {
                 self.dismiss(stdout);
-                KeyOutcome::Forward(key_to_bytes(key))
+                KeyOutcome::Forward(input.raw.clone())
             }
         }
     }
@@ -1994,10 +2159,11 @@ impl InputHandler {
 
     fn process_key_hidden(
         &mut self,
-        key: &KeyEvent,
+        input: &KeyInput,
         parser: &Arc<Mutex<TerminalParser>>,
         stdout: &mut dyn Write,
     ) -> KeyOutcome {
+        let key = &input.event;
         // The manual trigger key must be checked BEFORE it is applied to the
         // keystroke buffer model. A trigger bound to a control letter (e.g.
         // ctrl+o) would otherwise be classified by BufferModel::apply_key as a
@@ -2006,6 +2172,15 @@ impl InputHandler {
         // any ctrl+letter trigger hits the reset arm. Handle the trigger first
         // so the model keeps the buffer the user typed.
         if key == &self.keybindings.trigger {
+            // Never consume the trigger key outside the shell prompt: a
+            // foreground job, TUI, or password reader owns the tty and expects
+            // its bytes verbatim (Ctrl+/ = 0x1F included). The parser's
+            // in_prompt flag can be stale, so ask the same eligibility gate the
+            // popup uses before deciding this key is ours.
+            if !self.popup_eligible_now(parser) {
+                self.maybe_apply_input_model(key, parser, stdout);
+                return KeyOutcome::Forward(input.raw.clone());
+            }
             self.debounce_suppressed = false;
             // If the most recent set_command_buffer hasn't been followed by a
             // display-changing op yet (the shell hasn't echoed the last typed
@@ -2034,17 +2209,19 @@ impl InputHandler {
                 self.trigger_requested = true;
                 self.manual_trigger_stashed = true;
             } else {
-                self.trigger(parser, stdout);
+                // Fire from the debounce loop, not here: sync suggestion work
+                // must not block input. The loop lets a manual trigger bypass
+                // `auto_trigger = false`.
+                self.manual_trigger_stashed = true;
+                return KeyOutcome::TriggerRequested;
             }
             return KeyOutcome::Forward(Vec::new());
         }
         self.maybe_apply_input_model(key, parser, stdout);
         match key {
-            KeyEvent::Printable(c) => {
+            KeyEvent::Printable(_) => {
                 self.debounce_suppressed = false;
-                let mut buf = [0u8; 4];
-                let forward = c.encode_utf8(&mut buf).as_bytes().to_vec();
-                KeyOutcome::Forward(forward)
+                KeyOutcome::Forward(input.raw.clone())
             }
             KeyEvent::ArrowUp
             | KeyEvent::ArrowDown
@@ -2053,39 +2230,26 @@ impl InputHandler {
                 // History navigation — suppress debounce so the popup doesn't
                 // trigger on buffer changes from shell history recall.
                 self.debounce_suppressed = true;
-                KeyOutcome::Forward(key_to_bytes(key))
+                KeyOutcome::Forward(input.raw.clone())
             }
-            _ => KeyOutcome::Forward(key_to_bytes(key)),
+            _ => KeyOutcome::Forward(input.raw.clone()),
         }
     }
-    pub fn trigger(&mut self, parser: &Arc<Mutex<TerminalParser>>, stdout: &mut dyn Write) {
-        {
-            let (in_alt, at_prompt, in_secure) = match parser.lock() {
-                Ok(p) => (
-                    p.state().in_alt_screen(),
-                    p.state().in_prompt(),
-                    p.state().in_secure_input(),
-                ),
-                Err(_) => (false, false, false),
-            };
-            // Prompt markers are authoritative; alternate-screen remains a
-            // defense-in-depth check for applications that leave it enabled.
-            let blocklist = self.effective_tui_blocklist();
-            if !popup_eligible(at_prompt, in_alt, in_secure, &blocklist, self.inner_tty_fd) {
-                tracing::debug!(
-                    "suppressing popup: in_alt_screen={}, in_prompt={}, in_secure_input={}",
-                    in_alt,
-                    at_prompt,
-                    in_secure
-                );
-                return;
-            }
+    /// First phase of a trigger: eligibility, parser snapshot, and reset of
+    /// the previous generator. Runs under the handler lock but performs NO
+    /// suggestion work, so the lock is held only for cheap state reads.
+    ///
+    /// The returned [`TriggerJob`] is computed off-lock by [`compute_trigger`]
+    /// and applied by [`Self::finish_trigger`].
+    pub fn begin_trigger(&mut self, parser: &Arc<Mutex<TerminalParser>>) -> TriggerBegin {
+        let mut render = Vec::new();
+        if !self.popup_eligible_now(parser) {
+            tracing::debug!(
+                "suppressing popup: ineligible terminal state (alt screen, not at prompt, \
+                 secure input, foreground job, or blocklisted process)"
+            );
+            return TriggerBegin { job: None, render };
         }
-        // main entry point of the suggestion pipeline (debounce loop, Task B
-        // buffer_dirty/cwd_dirty, SIGWINCH). If the parser mutex is poisoned
-        // we can't read the buffer or cursor, so log and bail out — the next
-        // PTY input drives a retry. Propagating the poison here would crash
-        // the proxy.
         let (buffer, cursor, cwd, shell_env, cursor_row, cursor_col, screen_rows, screen_cols) =
             match parser.lock() {
                 Ok(mut p) => {
@@ -2095,17 +2259,13 @@ impl InputHandler {
                         self.overlay_scroll_deficit = 0;
                     }
                     let state = p.state();
-                    let buffer = state.command_buffer().unwrap_or("").to_string();
-                    let cursor = state.buffer_cursor();
-                    let cwd = state.cwd().cloned().unwrap_or_else(|| PathBuf::from("."));
-                    let shell_env = state.shell_env().cloned();
                     let (cursor_row, cursor_col) = state.cursor_position();
                     let (screen_rows, screen_cols) = state.screen_dimensions();
                     (
-                        buffer,
-                        cursor,
-                        cwd,
-                        shell_env,
+                        state.command_buffer().unwrap_or("").to_string(),
+                        state.buffer_cursor(),
+                        state.cwd().cloned().unwrap_or_else(|| PathBuf::from(".")),
+                        state.shell_env().cloned(),
                         cursor_row,
                         cursor_col,
                         screen_rows,
@@ -2114,39 +2274,27 @@ impl InputHandler {
                 }
                 Err(e) => {
                     tracing::warn!("parser mutex poisoned in trigger: {e} — skipping trigger");
-                    return;
+                    return TriggerBegin { job: None, render };
                 }
             };
 
         if buffer.is_empty() {
             if self.visible {
-                self.dismiss(stdout);
+                self.dismiss(&mut render);
             }
-            return;
+            return TriggerBegin { job: None, render };
         }
 
-        // Idempotency guard: if the buffer + cursor are unchanged since the
-        // last trigger that populated a still-visible popup, skip the whole
-        // trigger body. Two reasons:
-        //   1. `suggest_sync` would return the same results — redundant work.
-        //   2. The empty-sync + no-async branch below calls `dismiss()`,
-        //      which would nuke a popup that had been populated by a prior
-        //      trigger's async generator merge (the sync pass sees empty,
-        //      but the visible content came from async). See the bug-repro
-        //      test `test_trigger_idempotent_when_buffer_unchanged`.
-        // `dismiss()` invalidates the fingerprint, and a genuine buffer
-        // edit produces a different fingerprint — so ESC-dismiss and real
-        // edits both take the full trigger path as before. The async
-        // merge path (`try_merge_dynamic`) is separate and unaffected.
+        // Idempotency guard: unchanged buffer with a still-visible popup would
+        // only recompute the same suggestions, and the empty-sync branch would
+        // wrongly dismiss a popup populated by a prior async merge.
         let fingerprint = buffer_fingerprint(&buffer, cursor, shell_env.as_ref());
         if self.visible && self.last_trigger_fingerprint == Some(fingerprint) {
-            return;
+            return TriggerBegin { job: None, render };
         }
 
         let ctx = parse_command_context(&buffer, cursor);
-
-        // All providers fire on every trigger (no cache).
-        let providers_to_spawn: Vec<Arc<dyn AsyncProvider>> = self.async_providers.clone();
+        let providers = self.async_providers.clone();
 
         // Abort any in-flight generator task before dropping the receiver,
         // otherwise the spawned task leaks (tx.send blocks on dropped rx).
@@ -2158,264 +2306,155 @@ impl InputHandler {
         self.feedback = AsyncFeedback::Idle;
         self.pending_failed.clear();
         self.pending_empty_count = 0;
-
         self.buffer_generation = self.buffer_generation.wrapping_add(1);
 
-        let sync_result =
-            self.engine
-                .suggest_sync_with_env(&ctx, &cwd, &buffer, shell_env.as_ref());
-        // When Ask AI is active, guarantee the sentinel is present so the popup
-        // shows even with zero sync matches; pin_ask_ai (in
-        // replace_suggestions_and_reset_overlay) keeps it at index 0 after ranking.
-        let sync_result = match sync_result {
-            Ok(mut r) if self.ask_ai_active() => {
-                if !r
-                    .suggestions
-                    .iter()
-                    .any(|s| s.kind == suggest::SuggestionKind::AskAi)
-                {
-                    r.suggestions.push(Self::ask_ai_sentinel());
-                }
-                Ok(r)
-            }
-            other => other,
-        };
-
-        let suggestions = match sync_result {
-            Ok(r) => r.suggestions,
-            Err(e) => {
-                tracing::debug!("suggest_sync failed: {e}");
-                Vec::new()
-            }
-        };
-
-        // Zoxide context (`z`/`zi`): the sync pool is already exactly
-        // zoxide + history. Shell/LLM generators would only crowd those
-        // rows below the visible window before the re-rank, so skip them.
-        let zoxide_only = self.engine.is_zoxide_context(&ctx);
-        if !suggestions.is_empty() {
-            self.replace_suggestions_and_reset_overlay(suggestions);
-            self.visible = true;
-            // Spawn the selected async providers. All providers fire on
-            // every trigger (no cache).
-            if !zoxide_only && !providers_to_spawn.is_empty() {
-                self.spawn_async_providers(
-                    &ctx,
-                    &cwd,
-                    shell_env.clone(),
-                    &buffer,
-                    cursor,
-                    providers_to_spawn,
-                );
-            }
-            self.render_at(stdout, cursor_row, cursor_col, screen_rows, screen_cols);
-            self.last_trigger_fingerprint = Some(fingerprint);
-        } else if !zoxide_only && !providers_to_spawn.is_empty() {
-            // No sync or cached matches, but async providers (shell
-            // completions / LLM) may still produce some. Keep any visible
-            // popup on screen — do NOT dismiss — and spawn the generators;
-            // try_merge_dynamic merges their results in place. Dismissing here
-            // is what caused the gap at a word boundary (e.g. `git `) before
-            // async subcommands arrived.
-            self.spawn_async_providers(
-                &ctx,
-                &cwd,
-                shell_env.clone(),
-                &buffer,
+        TriggerBegin {
+            job: Some(TriggerJob {
+                generation: self.buffer_generation,
+                fingerprint,
+                ctx,
+                cwd,
+                buffer,
                 cursor,
-                providers_to_spawn,
-            );
-        } else if self.visible && !self.ask_ai_active() {
-            // Nothing to show and nothing pending. ask_ai_active() guarantees
-            // the sentinel was injected into a non-empty result above, so
-            // reaching here means Ask AI is disabled and there is genuinely
-            // nothing to display.
-            self.dismiss(stdout);
+                shell_env,
+                cursor_row,
+                cursor_col,
+                screen_rows,
+                screen_cols,
+                providers,
+                engine: Arc::clone(&self.engine),
+                ask_ai_active: self.ask_ai_active(),
+            }),
+            render,
         }
     }
 
-    /// Synchronous phase of the bounded-block trigger for the debounce path.
+    /// Second phase: apply a [`ComputedTrigger`] if it is still current.
     ///
-    /// Runs `suggest_sync`, paints sync-only results, and spawns generators.
-    /// If `render_block_ms > 0` and a high-priority generator is pending,
-    /// returns `TriggerPrepared::NeedsBlock` with the channel receiver so the
-    /// debounce loop can `await` the bounded window **outside** the
-    /// `std::sync::Mutex` lock. Otherwise returns `TriggerPrepared::Painted`.
-    ///
-    /// Render bytes are appended to `stdout`. Caller writes them to stdout
-    /// after releasing the lock.
-    pub fn prepare_trigger_with_block(
+    /// Drops results when a newer trigger started (`buffer_generation`) or
+    /// the live parser buffer drifted since the snapshot. `block` enables the
+    /// bounded-block contract for the debounce path.
+    pub fn finish_trigger(
         &mut self,
         parser: &Arc<Mutex<TerminalParser>>,
+        job: &TriggerJob,
+        computed: ComputedTrigger,
         stdout: &mut Vec<u8>,
+        block: bool,
     ) -> TriggerPrepared {
-        // Same eligibility gate as trigger(): suppress popups when not at prompt or in alt screen.
-        // The debounce loop calls this instead of trigger(), so it must enforce the same rules.
+        if self.buffer_generation != job.generation {
+            tracing::debug!("dropping stale trigger results (generation moved)");
+            return TriggerPrepared::Painted;
+        }
         {
-            let (in_alt, at_prompt, in_secure) = match parser.lock() {
-                Ok(p) => (
-                    p.state().in_alt_screen(),
-                    p.state().in_prompt(),
-                    p.state().in_secure_input(),
-                ),
-                Err(_) => (false, false, false),
+            let live = match parser.lock() {
+                Ok(p) => {
+                    let state = p.state();
+                    buffer_fingerprint(
+                        state.command_buffer().unwrap_or(""),
+                        state.buffer_cursor(),
+                        state.shell_env(),
+                    )
+                }
+                Err(e) => {
+                    tracing::warn!("parser mutex poisoned in finish_trigger: {e}");
+                    return TriggerPrepared::Painted;
+                }
             };
-            let blocklist = self.effective_tui_blocklist();
-            if !popup_eligible(at_prompt, in_alt, in_secure, &blocklist, self.inner_tty_fd) {
+            if live != job.fingerprint {
+                tracing::debug!("dropping stale trigger results (buffer drifted)");
                 return TriggerPrepared::Painted;
             }
         }
 
-        // Extract parser state.
-        let (buffer, cursor, cwd, shell_env, cursor_row, cursor_col, screen_rows, screen_cols) =
-            match parser.lock() {
-                Ok(mut p) => {
-                    if p.state_mut().take_cpr_synced() {
-                        self.overlay_scroll_deficit = 0;
-                    }
-                    let state = p.state();
-                    let buffer = state.command_buffer().unwrap_or("").to_string();
-                    let cursor = state.buffer_cursor();
-                    let cwd = state.cwd().cloned().unwrap_or_else(|| PathBuf::from("."));
-                    let shell_env = state.shell_env().cloned();
-                    let (cursor_row, cursor_col) = state.cursor_position();
-                    let (screen_rows, screen_cols) = state.screen_dimensions();
-                    (
-                        buffer,
-                        cursor,
-                        cwd,
-                        shell_env,
-                        cursor_row,
-                        cursor_col,
-                        screen_rows,
-                        screen_cols,
-                    )
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "parser mutex poisoned in prepare_trigger_with_block: {e} — skipping"
-                    );
-                    return TriggerPrepared::Painted;
-                }
-            };
-
-        if buffer.is_empty() {
-            if self.visible {
-                self.dismiss(stdout);
+        if !computed.sync_suggestions.is_empty() {
+            self.replace_suggestions_and_reset_overlay(computed.sync_suggestions.clone());
+            self.visible = true;
+            if computed.spawn_async {
+                self.spawn_async_providers(
+                    &job.ctx,
+                    &job.cwd,
+                    job.shell_env.clone(),
+                    &job.buffer,
+                    job.cursor,
+                    job.providers.clone(),
+                );
             }
-            return TriggerPrepared::Painted;
-        }
-
-        let fingerprint = buffer_fingerprint(&buffer, cursor, shell_env.as_ref());
-        if self.visible && self.last_trigger_fingerprint == Some(fingerprint) {
-            return TriggerPrepared::Painted;
-        }
-
-        let ctx = parse_command_context(&buffer, cursor);
-
-        let providers_to_spawn: Vec<Arc<dyn AsyncProvider>> = self.async_providers.clone();
-
-        if let Some(handle) = self.dynamic_task.take() {
-            handle.abort();
-        }
-        self.dynamic_rx = None;
-        self.dynamic_ctx = None;
-        self.feedback = AsyncFeedback::Idle;
-        self.pending_failed.clear();
-        self.pending_empty_count = 0;
-        self.buffer_generation = self.buffer_generation.wrapping_add(1);
-
-        let result =
-            match self
-                .engine
-                .suggest_sync_with_env(&ctx, &cwd, &buffer, shell_env.as_ref())
-            {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    tracing::debug!("suggest_sync failed in prepare_trigger_with_block: {e}");
-                    None
-                }
-            };
-        // Ask AI: guarantee the sentinel so the popup shows even with zero
-        // sync matches (mirrors the normalization in trigger()).
-        let result = match result {
-            Some(mut r) if self.ask_ai_active() => {
-                if !r
-                    .suggestions
-                    .iter()
-                    .any(|s| s.kind == suggest::SuggestionKind::AskAi)
-                {
-                    r.suggestions.push(Self::ask_ai_sentinel());
-                }
-                Some(r)
-            }
-            other => other,
-        };
-
-        let sync_suggestions = result.map(|r| r.suggestions).unwrap_or_default();
-        // Zoxide context (`z`/`zi`): sync pool is already zoxide + history;
-        // skip shell/LLM generators so they can't crowd those rows out.
-        let spawn_async = !providers_to_spawn.is_empty() && !self.engine.is_zoxide_context(&ctx);
-        let needs_block = self.render_block_ms > 0 && spawn_async;
-        // Keep a visible popup alive while async providers may still produce matches;
-        // dismissing here would reopen the word-boundary gap the immediate path (step 2)
-        // already fixed. When nothing is pending and Ask AI is off there is
-        // nothing left to show.
-        if sync_suggestions.is_empty() && self.visible && !spawn_async && !self.ask_ai_active() {
+            self.render_at(
+                stdout,
+                job.cursor_row,
+                job.cursor_col,
+                job.screen_rows,
+                job.screen_cols,
+            );
+            self.last_trigger_fingerprint = Some(job.fingerprint);
+        } else if computed.spawn_async {
+            // No sync matches, but async generators may still produce some:
+            // keep the popup alive and merge their results in place.
+            self.spawn_async_providers(
+                &job.ctx,
+                &job.cwd,
+                job.shell_env.clone(),
+                &job.buffer,
+                job.cursor,
+                job.providers.clone(),
+            );
+        } else if self.visible && !self.ask_ai_active() {
             self.dismiss(stdout);
         }
 
-        // Spawn the selected async providers.
-        if spawn_async {
-            self.spawn_async_providers(
-                &ctx,
-                &cwd,
-                shell_env.clone(),
-                &buffer,
-                cursor,
-                providers_to_spawn,
-            );
-        }
-
-        if needs_block {
-            // Take the rx out of self. The caller awaits it outside the lock,
-            // then calls apply_block_result to merge and repaint.
+        if block && self.render_block_ms > 0 && computed.spawn_async {
             if let Some(rx) = self.dynamic_rx.take() {
-                // Paint sync-only to give immediate feedback while waiting.
-                if !sync_suggestions.is_empty() {
-                    self.replace_suggestions_and_reset_overlay(sync_suggestions.clone());
-                    self.visible = true;
-                    self.render_at(stdout, cursor_row, cursor_col, screen_rows, screen_cols);
-                }
-
                 return TriggerPrepared::NeedsBlock {
                     rx,
-                    sync_suggestions,
+                    sync_suggestions: computed.sync_suggestions,
                     block_ms: self.render_block_ms,
-                    cursor_row,
-                    cursor_col,
-                    screen_rows,
-                    screen_cols,
-                    fingerprint,
-                    current_word: ctx.current_word.clone(),
+                    cursor_row: job.cursor_row,
+                    cursor_col: job.cursor_col,
+                    screen_rows: job.screen_rows,
+                    screen_cols: job.screen_cols,
+                    fingerprint: job.fingerprint,
+                    current_word: job.ctx.current_word.clone(),
                 };
             }
-        }
-
-        // No block needed — paint the merged pool and let dynamic_merge_loop
-        // handle any async backfill.
-        if !sync_suggestions.is_empty() {
-            self.replace_suggestions_and_reset_overlay(sync_suggestions);
-            self.visible = true;
-            self.render_at(stdout, cursor_row, cursor_col, screen_rows, screen_cols);
-            self.last_trigger_fingerprint = Some(fingerprint);
         }
 
         TriggerPrepared::Painted
     }
 
-    /// Apply the result of the bounded-block window after the debounce loop
-    /// awaited the async generator outside the mutex lock.
+    /// Full trigger for callers that do not use the bounded-block window.
+    pub fn trigger(&mut self, parser: &Arc<Mutex<TerminalParser>>, stdout: &mut dyn Write) {
+        let begin = self.begin_trigger(parser);
+        let _ = stdout.write_all(&begin.render);
+        let Some(job) = begin.job else { return };
+        let computed = compute_trigger(&job);
+        let mut render = Vec::new();
+        if let TriggerPrepared::NeedsBlock { rx, .. } =
+            self.finish_trigger(parser, &job, computed, &mut render, false)
+        {
+            // Never leak the receiver even if a caller violates block=false.
+            self.dynamic_rx = Some(rx);
+        }
+        let _ = stdout.write_all(&render);
+    }
+
+    /// Synchronous phase of the bounded-block trigger for the debounce path.
+    ///
+    /// Kept as a wrapper over begin/compute/finish for existing tests; the
+    /// production debounce loop runs the compute step on the blocking pool.
+    pub fn prepare_trigger_with_block(
+        &mut self,
+        parser: &Arc<Mutex<TerminalParser>>,
+        stdout: &mut Vec<u8>,
+    ) -> TriggerPrepared {
+        let begin = self.begin_trigger(parser);
+        stdout.extend_from_slice(&begin.render);
+        let Some(job) = begin.job else {
+            return TriggerPrepared::Painted;
+        };
+        let computed = compute_trigger(&job);
+        self.finish_trigger(parser, &job, computed, stdout, true)
+    }
     #[allow(clippy::too_many_arguments)] // all args are genuinely independent
     pub fn apply_block_result(
         &mut self,
@@ -2434,23 +2473,12 @@ impl InputHandler {
     ) {
         // Gate: only apply results when popup is still eligible (at prompt, not in alt screen).
         // This prevents late async results from rendering after command execution starts.
-        {
-            let (in_alt, at_prompt, in_secure) = match parser.lock() {
-                Ok(p) => (
-                    p.state().in_alt_screen(),
-                    p.state().in_prompt(),
-                    p.state().in_secure_input(),
-                ),
-                Err(_) => return,
-            };
-            let blocklist = self.effective_tui_blocklist();
-            if !popup_eligible(at_prompt, in_alt, in_secure, &blocklist, self.inner_tty_fd) {
-                // Drop all pending results — they're stale now.
-                self.dynamic_rx = None;
-                self.dynamic_task = None;
-                self.dynamic_ctx = None;
-                return;
-            }
+        if !self.popup_eligible_now(parser) {
+            // Drop all pending results — they're stale now.
+            self.dynamic_rx = None;
+            self.dynamic_task = None;
+            self.dynamic_ctx = None;
+            return;
         }
 
         let was_timeout = rx_on_timeout.is_some();
@@ -2734,23 +2762,12 @@ impl InputHandler {
     ) -> bool {
         // Gate: only merge results when popup is still eligible (at prompt, not in alt screen).
         // This prevents late async results from rendering after command execution starts.
-        {
-            let (in_alt, at_prompt, in_secure) = match parser.lock() {
-                Ok(p) => (
-                    p.state().in_alt_screen(),
-                    p.state().in_prompt(),
-                    p.state().in_secure_input(),
-                ),
-                Err(_) => return false,
-            };
-            let blocklist = self.effective_tui_blocklist();
-            if !popup_eligible(at_prompt, in_alt, in_secure, &blocklist, self.inner_tty_fd) {
-                // Drop all pending results — they're stale now.
-                self.dynamic_rx = None;
-                self.dynamic_task = None;
-                self.dynamic_ctx = None;
-                return false;
-            }
+        if !self.popup_eligible_now(parser) {
+            // Drop all pending results — they're stale now.
+            self.dynamic_rx = None;
+            self.dynamic_task = None;
+            self.dynamic_ctx = None;
+            return false;
         }
 
         let mut messages = Vec::new();
@@ -4206,47 +4223,13 @@ fn merge_dedup_against(existing: &[Suggestion], incoming: Vec<Suggestion>) -> Ve
         .collect()
 }
 
-/// Convert a KeyEvent back to raw bytes for forwarding to PTY.
+/// Convert a KeyEvent back to raw bytes.
+///
+/// Only for synthesized bytes (accept fill, Enter, provider actions, tests).
+/// Forwarding an unconsumed key uses [`KeyInput::raw`], which preserves the
+/// original sequence exactly.
 pub fn key_to_bytes(key: &KeyEvent) -> Vec<u8> {
-    match key {
-        KeyEvent::Tab => vec![0x09],
-        KeyEvent::Enter => vec![0x0D],
-        KeyEvent::Escape => vec![0x1B],
-        KeyEvent::ArrowUp => vec![0x1B, b'[', b'A'],
-        KeyEvent::ArrowDown => vec![0x1B, b'[', b'B'],
-        KeyEvent::ArrowRight => vec![0x1B, b'[', b'C'],
-        KeyEvent::ArrowLeft => vec![0x1B, b'[', b'D'],
-        KeyEvent::ArrowUpSs3 => vec![0x1B, b'O', b'A'],
-        KeyEvent::ArrowDownSs3 => vec![0x1B, b'O', b'B'],
-        KeyEvent::ArrowRightSs3 => vec![0x1B, b'O', b'C'],
-        KeyEvent::ArrowLeftSs3 => vec![0x1B, b'O', b'D'],
-        KeyEvent::PageUp => vec![0x1B, b'[', b'5', b'~'],
-        KeyEvent::PageDown => vec![0x1B, b'[', b'6', b'~'],
-        KeyEvent::Home => vec![0x1B, b'[', b'H'],
-        KeyEvent::HomeCsiTilde => vec![0x1B, b'[', b'1', b'~'],
-        KeyEvent::HomeCsi7Tilde => vec![0x1B, b'[', b'7', b'~'],
-        KeyEvent::HomeSs3 => vec![0x1B, b'O', b'H'],
-        KeyEvent::End => vec![0x1B, b'[', b'F'],
-        KeyEvent::EndCsiTilde => vec![0x1B, b'[', b'4', b'~'],
-        KeyEvent::EndCsi8Tilde => vec![0x1B, b'[', b'8', b'~'],
-        KeyEvent::EndSs3 => vec![0x1B, b'O', b'F'],
-        KeyEvent::CtrlSpace => vec![0x00],
-        KeyEvent::CtrlSlash => vec![0x1F],
-        KeyEvent::Backspace => vec![0x7F],
-        KeyEvent::Ctrl(c) => {
-            if !c.is_ascii_lowercase() {
-                tracing::error!(char = ?c, "Ctrl(char) contains non-lowercase ASCII — skipping");
-                return Vec::new();
-            }
-            vec![*c as u8 - 0x60]
-        }
-        KeyEvent::Printable(c) => {
-            let mut buf = [0u8; 4];
-            c.encode_utf8(&mut buf).as_bytes().to_vec()
-        }
-        KeyEvent::CursorPositionReport(_, _) => Vec::new(), // intercepted in proxy
-        KeyEvent::Raw(bytes) => bytes.clone(),
-    }
+    crate::input::key_event_to_bytes(key)
 }
 
 #[cfg(test)]
@@ -5029,6 +5012,8 @@ mod tests {
             mode_flash: None,
             tui_process_blocklist: Vec::new(),
             inner_tty_fd: None,
+            foreground_tty_fd: None,
+            shell_pgid: None,
         }
     }
 
@@ -5054,6 +5039,74 @@ mod tests {
         let mut p = parser::TerminalParser::new(24, 80);
         p.process_bytes(b"\x1b]133;A\x07"); // OSC 133;A sets in_prompt = true
         p
+    }
+
+    /// Spawn `/bin/sh` on a fresh isolated PTY pair. Returns the master (kept
+    /// alive by the caller), the child, and the shell's pgrp. The master's
+    /// foreground pgrp is the shell, so passing a different `shell_pgid` to the
+    /// popup gate simulates a foreground job owning the tty.
+    fn spawn_shell_on_pty() -> (std::os::fd::OwnedFd, std::process::Child, libc::pid_t) {
+        let (master, slave) = crate::spawn::open_pty_pair().expect("open pty");
+        let child = crate::spawn::spawn_shell_with_pty(
+            std::ffi::OsStr::new("/bin/sh"),
+            &[],
+            std::os::fd::AsRawFd::as_raw_fd(&slave),
+            true,
+        )
+        .expect("spawn shell on pty");
+        drop(slave);
+        let shell_pgid = child.id() as libc::pid_t;
+        (master, child, shell_pgid)
+    }
+
+    #[test]
+    fn test_foreground_job_suppresses_popup_eligibility() {
+        let (master, mut child, shell_pgid) = spawn_shell_on_pty();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&master);
+        assert!(
+            popup_eligible(
+                true,
+                false,
+                false,
+                &[],
+                Some(fd),
+                Some(fd),
+                Some(shell_pgid)
+            ),
+            "the shell's own pgrp at the prompt must be eligible"
+        );
+        assert!(
+            !popup_eligible(
+                true,
+                false,
+                false,
+                &[],
+                Some(fd),
+                Some(fd),
+                Some(shell_pgid + 1)
+            ),
+            "a foreground job pgrp must suppress the popup even when in_prompt is stale"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn test_hidden_trigger_forwards_when_foreground_job_owns_tty() {
+        let (master, mut child, shell_pgid) = spawn_shell_on_pty();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&master);
+        let mut handler = make_handler().with_foreground_tty_fd(Some(fd), Some(shell_pgid + 1));
+        let parser = Arc::new(Mutex::new(make_parser_at_prompt()));
+        let mut out: Vec<u8> = Vec::new();
+        let outcome = handler.process_key(&KeyEvent::CtrlSlash, &parser, &mut out);
+        assert_eq!(
+            outcome,
+            KeyOutcome::Forward(vec![0x1F]),
+            "the trigger key must reach a foreground job byte-for-byte"
+        );
+        drop(master);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     fn numbered_suggestions(count: usize) -> Vec<Suggestion> {
@@ -7204,7 +7257,7 @@ mod tests {
         let mut handler = make_handler()
             .with_shell_kind(ShellKind::Fish)
             .with_keybindings(kb);
-        let parser = Arc::new(Mutex::new(parser::TerminalParser::new(24, 80)));
+        let parser = Arc::new(Mutex::new(make_parser_at_prompt()));
         let mut buf = Vec::new();
 
         // Type "git" — the keystroke model tracks it for non-zsh shells.
@@ -8402,7 +8455,7 @@ mod tests {
     #[test]
     fn test_manual_trigger_clears_debounce_suppression() {
         let mut handler = make_handler();
-        let parser = Arc::new(Mutex::new(parser::TerminalParser::new(24, 80)));
+        let parser = Arc::new(Mutex::new(make_parser_at_prompt()));
         let mut buf = Vec::new();
         // Suppress via arrow
         handler.process_key(&KeyEvent::ArrowUp, &parser, &mut buf);
@@ -8410,6 +8463,56 @@ mod tests {
         // Clear via manual trigger (Ctrl+/)
         handler.process_key(&KeyEvent::CtrlSlash, &parser, &mut buf);
         assert!(!handler.is_debounce_suppressed());
+    }
+
+    #[test]
+    fn hidden_key_forwards_original_raw_bytes() {
+        let mut handler = make_handler();
+        let parser = Arc::new(Mutex::new(make_parser_at_prompt()));
+        // Kitty CSI-u press for Ctrl-C: the popup does not consume it, so the
+        // exact original sequence must reach the shell, not 0x03.
+        let input = KeyInput {
+            event: KeyEvent::Ctrl('c'),
+            raw: b"\x1b[99;5u".to_vec(),
+        };
+        let outcome = handler.process_key_input(&input, &parser, &mut Vec::new());
+        assert_eq!(outcome, KeyOutcome::Forward(b"\x1b[99;5u".to_vec()));
+    }
+
+    #[test]
+    fn trigger_compute_runs_without_handler_lock() {
+        let mut handler = make_handler();
+        let parser = Arc::new(Mutex::new(make_parser_at_prompt()));
+        parser
+            .lock()
+            .unwrap()
+            .state_mut()
+            .set_command_buffer("git ch".to_string(), 6);
+        let begin = handler.begin_trigger(&parser);
+        let job = begin.job.expect("non-empty buffer must produce a job");
+
+        // The compute phase takes no handler lock: another thread can acquire
+        // it while the (potentially slow) suggestion work would be running.
+        let handler = Arc::new(Mutex::new(handler));
+        let handler_for_lock = Arc::clone(&handler);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let locker = std::thread::spawn(move || {
+            let guard = handler_for_lock
+                .lock()
+                .expect("handler lock must be free during compute");
+            locked_tx.send(()).expect("signal lock acquired");
+            drop(guard);
+        });
+        locked_rx.recv().expect("handler lock acquired");
+        locker.join().expect("locker thread");
+
+        let computed = compute_trigger(&job);
+        let mut out = Vec::new();
+        let prepared = handler
+            .lock()
+            .unwrap()
+            .finish_trigger(&parser, &job, computed, &mut out, false);
+        assert!(matches!(prepared, TriggerPrepared::Painted));
     }
 
     // --- DynamicCtxSnapshot staleness truth table ---
@@ -10242,11 +10345,11 @@ mod tests {
         assert!(!blocklist.contains(&"zsh"), "zsh should not be blocked");
         // popup_eligible with empty vs default: zsh is allowed
         assert!(
-            popup_eligible(true, false, false, &[], None),
+            popup_eligible(true, false, false, &[], None, None, None),
             "empty blocklist must allow zsh at prompt"
         );
         assert!(
-            popup_eligible(true, false, false, DEFAULT_TUI_BLOCKLIST, None),
+            popup_eligible(true, false, false, DEFAULT_TUI_BLOCKLIST, None, None, None),
             "zsh at prompt with default blocklist must be allowed (foreground is not omp)"
         );
         // effective blocklist for fresh handler also allows zsh
@@ -10260,19 +10363,19 @@ mod tests {
         let empty: &[&str] = &[];
         // Empty blocklist must allow any process, and popup_eligible must allow when at prompt
         assert!(
-            popup_eligible(true, false, false, empty, None),
+            popup_eligible(true, false, false, empty, None, None, None),
             "empty blocklist must allow at prompt"
         );
         assert!(
-            !popup_eligible(false, false, false, empty, None),
+            !popup_eligible(false, false, false, empty, None, None, None),
             "not at prompt must still suppress even with empty blocklist"
         );
         assert!(
-            !popup_eligible(true, true, false, empty, None),
+            !popup_eligible(true, true, false, empty, None, None, None),
             "alt screen must suppress even with empty blocklist"
         );
         assert!(
-            !popup_eligible(true, false, true, empty, None),
+            !popup_eligible(true, false, true, empty, None, None, None),
             "secure input must suppress even with empty blocklist"
         );
         // InputHandler with empty custom blocklist: effective is just default, but if we
@@ -10285,7 +10388,7 @@ mod tests {
             "effective with empty custom still has defaults"
         );
         // Truly empty via direct call
-        assert!(popup_eligible(true, false, false, &[], None));
+        assert!(popup_eligible(true, false, false, &[], None, None, None));
     }
     #[tokio::test]
     async fn test_trigger_skips_async_providers_for_zoxide_context() {

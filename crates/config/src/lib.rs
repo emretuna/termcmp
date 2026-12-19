@@ -42,6 +42,7 @@ pub fn config_dir() -> Option<PathBuf> {
 #[serde(default)]
 pub struct TermcmpConfig {
     pub trigger: TriggerConfig,
+    pub input: InputConfig,
     pub popup: PopupConfig,
     pub suggest: SuggestConfig,
     pub keybindings: KeybindingsConfig,
@@ -51,6 +52,25 @@ pub struct TermcmpConfig {
     pub ai: AiConfig,
 }
 
+/// Raw-input parsing knobs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InputConfig {
+    /// How long an incomplete escape sequence (lone `ESC`, partial CSI/SS3,
+    /// unterminated bracketed paste) may sit in the key parser before it is
+    /// flushed as a literal key. Without this, a pending `ESC [` would stall
+    /// the next Ctrl-C/Enter forever. Clamped to 5..=200 ms.
+    pub escape_timeout_ms: u64,
+}
+
+impl Default for InputConfig {
+    fn default() -> Self {
+        Self {
+            escape_timeout_ms: 25,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TermcmpProviders {
@@ -58,23 +78,23 @@ pub struct TermcmpProviders {
     pub enabled: Vec<String>,
 }
 
-/// Experimental knobs. `agent_tracking` selects foreground-process-group
-/// mirroring for multiplexer agent tracking; unset resolves per topology —
-/// mirror inside tmux/herdr/tuios/rex/workmux, isolate on direct terminals so
-/// `/dev/tty` password prompts and job control work there.
-/// `session_isolation` is a legacy inverted alias.
+/// Experimental knobs. `agent_tracking` opts into foreground-process-group
+/// mirroring for multiplexer agent tracking. Unset (the default) resolves to
+/// the isolated topology everywhere, including tmux/herdr/tuios/rex/workmux,
+/// so `/dev/tty` password prompts and job control work. `session_isolation`
+/// is a legacy inverted alias.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExperimentalConfig {
     pub multi_terminal: bool,
     /// Foreground-process-group mirroring for multiplexer agent tracking
     /// (tmux pane_current_command, herdr/tuios foreground_process_group_id,
-    /// rex process.foreground, workmux). Unset (default) resolves per topology: mirror inside a
-    /// multiplexer so agent discovery sees the running agent, isolate on a
-    /// direct terminal so /dev/tty password prompts and job control work.
-    /// `true` mirrors everywhere; `false` isolates everywhere. Mirroring
-    /// lets /dev/tty readers contend with the proxy reader (documented
-    /// tradeoff). Read once at startup; changing it requires a restart.
+    /// rex process.foreground, workmux). Unset (default) isolates everywhere
+    /// and lets agent discovery observe `termcmp`; `true` mirrors everywhere
+    /// so the foreground agent is visible at the cost of `/dev/tty` readers
+    /// (sudo/ssh/git/pinentry) contending with the proxy reader; `false`
+    /// isolates everywhere. Read once at startup; changing it requires a
+    /// restart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_tracking: Option<bool>,
     /// Legacy alias for `agent_tracking` (inverted): `Some(false)` ==
@@ -914,6 +934,8 @@ pub fn all_field_paths() -> Vec<&'static str> {
         // [trigger]
         "trigger.delay_ms",
         "trigger.auto_trigger",
+        // [input]
+        "input.escape_timeout_ms",
         // [popup]
         "popup.max_visible",
         "popup.borders",
@@ -998,6 +1020,20 @@ impl TermcmpConfig {
     /// Exposed for TUI editor validation: callers can clone, normalize, and
     /// compare to detect out-of-range values without mutating the original.
     pub fn normalize(&mut self) {
+        if self.input.escape_timeout_ms < 5 {
+            tracing::warn!(
+                "input.escape_timeout_ms={} below minimum 5, clamping",
+                self.input.escape_timeout_ms,
+            );
+            self.input.escape_timeout_ms = 5;
+        }
+        if self.input.escape_timeout_ms > 200 {
+            tracing::warn!(
+                "input.escape_timeout_ms={} exceeds maximum 200, clamping",
+                self.input.escape_timeout_ms,
+            );
+            self.input.escape_timeout_ms = 200;
+        }
         if self.popup.max_visible == 0 {
             tracing::warn!(
                 "popup.max_visible=0 is invalid (would break popup scrolling), clamping to default {}",

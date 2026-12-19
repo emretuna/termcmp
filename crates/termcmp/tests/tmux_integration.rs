@@ -12,8 +12,8 @@ use std::time::Duration;
 /// Under isolation the proxy gives the inner shell its own session with the
 /// inner PTY slave as its controlling terminal, so every shell can claim the
 /// tty and enable monitor mode — bash 5.x on Linux included. Under the mirror
-/// topology (the unset default inside tmux/herdr, or explicit
-/// `agent_tracking = true`) the slave is never the shell's ctty: macOS +
+/// topology (explicit `agent_tracking = true`, or the legacy
+/// `session_isolation = false` alias) the slave is never the shell's ctty: macOS +
 /// bash 3.2 tolerated tcsetpgrp anyway, Linux bash 5.x reported "no job
 /// control in this shell". Tests asserting suspend/bg/fg reporting stay
 /// guarded so that a ctty-less topology skips instead of failing
@@ -73,8 +73,8 @@ fn send_signal_until(tmux: &mut TmuxSession, key: &str, expected: &str) {
 /// maps to `agent_tracking = true`): the outer tty's foreground pgrp is
 /// mirrored onto inner jobs, which is what tmux reads. Isolation cannot mirror
 /// (TIOCSPGRP onto an inner pgrp is EINVAL), so this observation needs the
-/// mirror — the unset default also mirrors inside tmux and is pinned by
-/// [`test_tmux_default_config_mirrors_inner_shell`].
+/// opt-in `agent_tracking = true` (or the legacy alias); the isolated default
+/// is pinned by [`test_tmux_default_config_isolates_inner_shell`].
 #[test]
 fn test_tmux_pane_current_command_shows_shell() {
     let tmux = TmuxSession::spawn_legacy();
@@ -140,56 +140,42 @@ fn test_tmux_pane_current_command_updates_with_foreground_job() {
     tmux.exit();
 }
 
-/// Test that the shipped default (experimental config unset) mirrors the
-/// inner shell inside tmux: the pane reports the inner shell while idle and
-/// the running job while it holds the foreground.
+/// The shipped default (experimental config unset) isolates the inner shell
+/// inside tmux: termcmp stays the pane's foreground process while the shell
+/// and its jobs run in their own session on the inner PTY.
 ///
-/// The unset default resolves per topology — mirror inside tmux/herdr/workmux
-/// so agent observation works out of the box, isolate on a direct terminal so
-/// `/dev/tty` prompts and job control work everywhere. Explicit
-/// `agent_tracking = true/false` always wins; isolation is pinned by
-/// [`test_tmux_explicit_isolation_hides_foreground_process`].
-///
-/// Same observations as
-/// [`test_tmux_agent_tracking_restores_foreground_visibility`], with the
-/// config left unset, including its `shell_has_job_control` guard: on Linux
-/// the inner slave is not a controlling terminal under the mirror topology, so
-/// bash 5.x keeps every child in the shell's own pgrp and there is no separate
-/// foreground job pgrp for tmux to observe.
+/// The unset default is isolation everywhere, multiplexers included, so
+/// `/dev/tty` password prompts and job control work out of the box. Explicit
+/// `agent_tracking = true` opts into mirroring; the legacy alias is inverted.
+/// Mirror coverage lives in
+/// [`test_tmux_agent_tracking_restores_foreground_visibility`].
 #[test]
-fn test_tmux_default_config_mirrors_inner_shell() {
-    let mut tmux = TmuxSession::spawn_default_topology();
+fn test_tmux_default_config_isolates_inner_shell() {
+    let mut tmux = TmuxSession::spawn();
     tmux.expect_output("$");
 
     let idle = tmux.display_message("#{pane_current_command}");
     assert!(
-        idle.contains("bash") && !idle.contains("termcmp"),
-        "unset config inside tmux must expose the inner shell while idle, got: {idle}"
+        idle.contains("termcmp"),
+        "unset config inside tmux must keep the proxy as the pane process, got: {idle}"
+    );
+    assert!(
+        shell_has_job_control(&mut tmux),
+        "the isolated default must give the inner shell a controlling terminal with job control"
     );
 
-    if !shell_has_job_control(&mut tmux) {
-        eprintln!(
-            "skipping foreground-job visibility under the unset default: shell lacks job \
-             control under the mirror topology on this platform"
-        );
-        tmux.exit();
-        return;
-    }
-
     tmux.send_line("sleep 20");
-    let running = tmux.wait_for_pane_command("sleep", Duration::from_secs(3));
+    // Isolation: the pane command is static; a brief settle lets the shell
+    // fork sleep so the assertion cannot pass merely because the job never
+    // started.
+    std::thread::sleep(Duration::from_millis(200));
+    let running = tmux.display_message("#{pane_current_command}");
     assert!(
-        running.contains("sleep"),
-        "unset config inside tmux must expose the foreground job, got: {running}"
+        running.contains("termcmp"),
+        "the isolated default must keep the proxy as the pane's foreground process, got: {running}"
     );
 
     tmux.send_keys("C-c");
-    let back = tmux.wait_for_pane_command("bash", Duration::from_secs(3));
-    assert!(
-        back.contains("bash"),
-        "mirror must hand the foreground back to the shell after SIGINT, got: {back}"
-    );
-
     tmux.exit();
 }
 
@@ -242,47 +228,57 @@ fn test_tmux_agent_tracking_restores_foreground_visibility() {
     tmux.exit();
 }
 
-/// Test that an explicit `session_isolation = true` opts back out of tracking.
-///
-/// The other half of the tri-state: a multiplexer pane whose user needs
-/// `/dev/tty` password readers keeps isolation, and the price is that tmux
-/// reports the pane as running `termcmp`. Uses [`TmuxSession::spawn`], which
-/// writes that key explicitly — the legacy alias still maps to
-/// `agent_tracking = false`, which is the same topology this explicit key
-/// selects, but the unset default inside a multiplexer is now the mirror.
+/// `/dev/tty` password readers work with the default config inside tmux:
+/// under isolation the reader opens the inner PTY slave, so the proxy is the
+/// only reader of the outer tty and no bytes are split. The popup must also
+/// stay off the echo-off prompt.
 #[test]
-fn test_tmux_explicit_isolation_hides_foreground_process() {
+fn test_tmux_default_config_dev_tty_password_roundtrip() {
+    // Same DECSC marker the popup renderer emits; normal shell output never
+    // contains it.
+    const POPUP_RENDER_MARKER: &[u8] = b"\x1b7";
     let mut tmux = TmuxSession::spawn();
     tmux.expect_output("$");
+    let before_prompt = tmux.capture_output().len();
 
-    tmux.send_line("sleep 20");
-    // Isolation: the pane command is static; a brief settle lets the shell
-    // fork sleep so the assertion cannot pass merely because the job never
-    // started.
-    std::thread::sleep(Duration::from_millis(200));
-    let running = tmux.display_message("#{pane_current_command}");
+    tmux.send_line(
+        "stty -echo < /dev/tty; read -r pw < /dev/tty; stty echo < /dev/tty; echo GOT_PW:$pw",
+    );
+    // Let the reader install echo-off and block on /dev/tty before typing.
+    std::thread::sleep(Duration::from_millis(500));
+    tmux.send_keys("p@ssw0rd-42");
+    tmux.send_keys("Enter");
+
     assert!(
-        running.contains("termcmp"),
-        "explicit isolation must keep the proxy as the pane's foreground process, got: {running}"
+        tmux.wait_for_bytes_after(b"GOT_PW:p@ssw0rd-42", before_prompt, Duration::from_secs(5)),
+        "the password must round-trip exactly through /dev/tty; output: {}",
+        tmux.capture_output()
+    );
+    assert!(
+        !tmux.wait_for_bytes_after(
+            POPUP_RENDER_MARKER,
+            before_prompt,
+            Duration::from_millis(500)
+        ),
+        "no popup may render over the password prompt"
     );
 
-    tmux.send_keys("C-c");
     tmux.exit();
 }
 
-/// Write an empty `[experimental]` config file (the shipped default) so the
-/// developer's real `~/.config/termcmp/config.toml` cannot leak into a
-/// topology assertion.
-fn unset_experimental_config() -> std::path::PathBuf {
+/// Write an `[experimental]` config file with `body` appended (empty body =
+/// the shipped default) so the developer's real
+/// `~/.config/termcmp/config.toml` cannot leak into a topology assertion.
+fn experimental_config(body: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
-        "termcmp-unset-experimental-{}-{}.toml",
+        "termcmp-experimental-{}-{}.toml",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    std::fs::write(&path, "[experimental]\n").expect("write unset-experimental config");
+    std::fs::write(&path, format!("[experimental]\n{body}")).expect("write experimental config");
     path
 }
 
@@ -304,23 +300,15 @@ fn tty_name_of(pid: u32) -> Option<String> {
     }
 }
 
-/// Unset experimental config on a **direct** spawn (no tmux) inside herdr must
-/// resolve to the mirror topology: herdr observes panes through the kernel
-/// foreground pgrp (`foreground_process_group_id`), so the default has to
-/// mirror there just like it does in tmux.
+/// Spawn termcmp on a direct PTY (no tmux) with `body` in `[experimental]` and
+/// the given environment overrides, then report `(shell ctty, termcmp ctty)`.
 ///
-/// The topology is structural and observable without tmux: the unset default
-/// decides whether the inner shell `setsid`s. Isolation gives the shell its
-/// own session with the inner PTY slave as its controlling terminal, so its
-/// ctty differs from termcmp's (the outer tty). The mirror keeps the shell in
-/// the proxy's session via `setpgid` only, so its ctty is still the outer tty
-/// — the terminal whose foreground pgrp herdr reads. `HERDR_ENV=1` with no
-/// `TMUX` is herdr's real pane environment; `TERM_PROGRAM` stays the harness's
-/// pinned `ghostty`, which is the leaked outer-terminal shape herdr produces.
-#[test]
-fn test_herdr_default_config_mirrors_inner_shell() {
-    let config = unset_experimental_config();
-    let mut proc = harness::TermcmpProcess::spawn_with_config(&config, &[("HERDR_ENV", "1")], &[]);
+/// Isolation gives the shell its own session with the inner PTY slave as its
+/// controlling terminal, so the two differ. The mirror keeps the shell in the
+/// proxy's session via `setpgid` only, so both share the outer tty.
+fn topology_ctty_pair(env_overrides: &[(&str, &str)], body: &str) -> (String, String) {
+    let config = experimental_config(body);
+    let mut proc = harness::TermcmpProcess::spawn_with_config(&config, env_overrides, &[]);
 
     // `printf` splits the marker so the echoed command line does not contain
     // `CTTYPAIR ` — only the executed output does.
@@ -348,82 +336,70 @@ fn test_herdr_default_config_mirrors_inner_shell() {
     let termcmp_tty =
         tty_name_of(termcmp_pid).expect("`ps -o tty=` must resolve termcmp's controlling tty");
 
-    assert_eq!(
-        shell_tty, termcmp_tty,
-        "unset config inside herdr must mirror, but the inner shell (pid {shell_pid}) sits on \
-         a different controlling terminal: shell tty {shell_tty:?}, termcmp (pid {termcmp_pid}) \
-         tty {termcmp_tty:?}. Isolation re-points the shell at the inner PTY slave; the mirror \
-         keeps the outer tty so herdr can read its foreground pgrp."
-    );
-
     let code = proc.exit_with_code(0);
     assert_eq!(
         code, 0,
-        "expected clean exit after the topology probe, got {code}"
+        "expected clean exit after the topology probe (shell pid {shell_pid}), got {code}"
+    );
+    (shell_tty, termcmp_tty)
+}
+
+/// Unset experimental config on a **direct** spawn (no tmux) inside herdr must
+/// resolve to the isolated topology: the inner shell gets its own session on
+/// the inner PTY slave, so `/dev/tty` prompts and job control work. `HERDR_ENV=1`
+/// with no `TMUX` is herdr's real pane environment; `TERM_PROGRAM` stays the
+/// harness's pinned `ghostty`, the leaked outer-terminal shape herdr produces.
+#[test]
+fn test_herdr_default_config_isolates_inner_shell() {
+    let (shell_tty, termcmp_tty) = topology_ctty_pair(&[("HERDR_ENV", "1")], "");
+    assert_ne!(
+        shell_tty, termcmp_tty,
+        "unset config inside herdr must isolate: the inner shell should sit on the inner PTY \
+         slave, not termcmp's outer tty. shell tty {shell_tty:?}, termcmp tty {termcmp_tty:?}"
     );
 }
 
-/// Unset experimental config on a **direct** spawn (no tmux) inside tuios
-/// must resolve to the mirror topology: tuios answers herdr's pane-observer
-/// socket API including `foreground_process_group_id`, so it observes panes
-/// through the kernel foreground pgrp exactly like herdr and the unset
-/// default has to mirror there too.
-///
-/// The env is tuios's real pane shape: `TUIOS_ENV=1` plus the herdr-compat
-/// `HERDR_ENV=1` it also exports, with no `TMUX`. `TUIOS_ENV` must win the
-/// precedence over the co-present `HERDR_ENV`. Same structural ctty probe
-/// as the herdr test: isolation gives the inner shell its own session on
-/// the inner PTY slave, while the mirror keeps it on termcmp's outer tty —
-/// the terminal whose foreground pgrp tuios reads. `TERM_PROGRAM` stays the
-/// harness's pinned `ghostty`, the leaked outer-terminal shape tuios
-/// produces.
+/// Opt-in `agent_tracking = true` restores the mirror inside herdr: the shell
+/// stays on the outer tty whose foreground pgrp herdr reads
+/// (`foreground_process_group_id`).
 #[test]
-fn test_tuios_default_config_mirrors_inner_shell() {
-    let config = unset_experimental_config();
-    let mut proc = harness::TermcmpProcess::spawn_with_config(
-        &config,
-        &[("TUIOS_ENV", "1"), ("HERDR_ENV", "1")],
-        &[],
-    );
-
-    // `printf` splits the marker so the echoed command line does not contain
-    // `CTTYPAIR ` — only the executed output does.
-    proc.send_line("printf 'CTTY%s\\n' \"PAIR $$ $(ps -o tty= -p $$)\"");
-    proc.expect_output("CTTYPAIR ");
-
-    let snapshot = proc.output_snapshot();
-    let text = String::from_utf8_lossy(&snapshot).into_owned();
-    let tail = text
-        .split("CTTYPAIR ")
-        .nth(1)
-        .unwrap_or_else(|| panic!("no CTTYPAIR output after the marker: {text}"));
-    let mut fields = tail.split_whitespace();
-    let shell_pid: i32 = fields
-        .next()
-        .expect("CTTYPAIR output must carry the shell pid")
-        .parse()
-        .unwrap_or_else(|e| panic!("shell pid must be numeric ({e}); tail: {tail:?}"));
-    let shell_tty = fields
-        .next()
-        .expect("CTTYPAIR output must carry the shell's controlling terminal")
-        .to_string();
-
-    let termcmp_pid = proc.child_pid().expect("termcmp must expose its pid");
-    let termcmp_tty =
-        tty_name_of(termcmp_pid).expect("`ps -o tty=` must resolve termcmp's controlling tty");
-
+fn test_herdr_agent_tracking_restores_mirror() {
+    let (shell_tty, termcmp_tty) =
+        topology_ctty_pair(&[("HERDR_ENV", "1")], "agent_tracking = true\n");
     assert_eq!(
         shell_tty, termcmp_tty,
-        "unset config inside tuios must mirror, but the inner shell (pid {shell_pid}) sits on \
-         a different controlling terminal: shell tty {shell_tty:?}, termcmp (pid {termcmp_pid}) \
-         tty {termcmp_tty:?}. Isolation re-points the shell at the inner PTY slave; the mirror \
-         keeps the outer tty so tuios can read its foreground pgrp."
+        "agent_tracking inside herdr must mirror: the shell should share termcmp's outer tty. \
+         shell tty {shell_tty:?}, termcmp tty {termcmp_tty:?}"
     );
+}
 
-    let code = proc.exit_with_code(0);
+/// Unset experimental config on a **direct** spawn (no tmux) inside tuios must
+/// resolve to the isolated topology, same structural ctty probe as herdr. The
+/// env is tuios's real pane shape: `TUIOS_ENV=1` plus the herdr-compat
+/// `HERDR_ENV=1` it also exports, with no `TMUX`; `TUIOS_ENV` wins precedence.
+#[test]
+fn test_tuios_default_config_isolates_inner_shell() {
+    let (shell_tty, termcmp_tty) =
+        topology_ctty_pair(&[("TUIOS_ENV", "1"), ("HERDR_ENV", "1")], "");
+    assert_ne!(
+        shell_tty, termcmp_tty,
+        "unset config inside tuios must isolate: the inner shell should sit on the inner PTY \
+         slave, not termcmp's outer tty. shell tty {shell_tty:?}, termcmp tty {termcmp_tty:?}"
+    );
+}
+
+/// Opt-in `agent_tracking = true` restores the mirror inside tuios, which
+/// answers herdr's pane-observer API including `foreground_process_group_id`.
+#[test]
+fn test_tuios_agent_tracking_restores_mirror() {
+    let (shell_tty, termcmp_tty) = topology_ctty_pair(
+        &[("TUIOS_ENV", "1"), ("HERDR_ENV", "1")],
+        "agent_tracking = true\n",
+    );
     assert_eq!(
-        code, 0,
-        "expected clean exit after the topology probe, got {code}"
+        shell_tty, termcmp_tty,
+        "agent_tracking inside tuios must mirror: the shell should share termcmp's outer tty. \
+         shell tty {shell_tty:?}, termcmp tty {termcmp_tty:?}"
     );
 }
 

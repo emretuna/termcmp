@@ -16,6 +16,7 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use overlay::{parse_style, PopupTheme};
 
 use crate::handler::{InputHandler, Keybindings};
+use crate::proxy::OverlaySender;
 use parser::TerminalParser;
 
 /// Handle returned by [`spawn_config_watcher`] that allows the caller to
@@ -102,6 +103,7 @@ pub fn spawn_config_watcher(
     config_path: PathBuf,
     handler: Arc<Mutex<InputHandler>>,
     parser: Arc<Mutex<TerminalParser>>,
+    overlay: OverlaySender,
 ) -> Result<ConfigWatcherHandle> {
     let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
 
@@ -218,7 +220,7 @@ pub fn spawn_config_watcher(
                 }
             };
 
-            match apply_config_reload(&handler, &parser, &config) {
+            match apply_config_reload(&handler, &parser, &config, &overlay) {
                 Ok(()) => {
                     tracing::info!("config reloaded successfully");
                     tracing::debug!(
@@ -252,6 +254,7 @@ fn apply_config_reload(
     handler: &Arc<Mutex<InputHandler>>,
     parser: &Arc<Mutex<TerminalParser>>,
     config: &TermcmpConfig,
+    overlay: &OverlaySender,
 ) -> Result<()> {
     let resolved_theme = config
         .theme
@@ -324,7 +327,7 @@ fn apply_config_reload(
         (overlay_bytes, h.overlay_write_ticket())
     };
     if !overlay_bytes.is_empty() {
-        if let Err(e) = crate::proxy::write_overlay_if_current(handler, ticket, &overlay_bytes) {
+        if let Err(e) = overlay.enqueue_outcome(ticket, overlay_bytes) {
             tracing::debug!("config reload overlay write/flush failed: {e}");
         }
     }
@@ -461,7 +464,13 @@ mod tests {
         let mut config = TermcmpConfig::default();
         config.popup.render_block_ms = 150;
 
-        apply_config_reload(&handler, &parser, &config).expect("config reload applies");
+        apply_config_reload(
+            &handler,
+            &parser,
+            &config,
+            &OverlaySender::detached_for_test(),
+        )
+        .expect("config reload applies");
 
         assert_eq!(handler.lock().unwrap().render_block_ms(), 150);
     }
@@ -485,7 +494,13 @@ mod tests {
         let mut config = TermcmpConfig::default();
         config.popup.tab_accepts_top = true;
 
-        apply_config_reload(&handler, &parser, &config).expect("config reload applies");
+        apply_config_reload(
+            &handler,
+            &parser,
+            &config,
+            &OverlaySender::detached_for_test(),
+        )
+        .expect("config reload applies");
 
         assert!(
             handler.lock().unwrap().tab_accepts_top(),
@@ -576,6 +591,7 @@ mod tests {
                 config_path.clone(),
                 Arc::clone(&handler),
                 Arc::clone(&parser),
+                OverlaySender::detached_for_test(),
             )
             .expect("watcher spawns");
 
@@ -637,6 +653,7 @@ mod tests {
                 config_path.clone(),
                 Arc::clone(&handler),
                 Arc::clone(&parser),
+                OverlaySender::detached_for_test(),
             )
             .expect("watcher spawns");
 
@@ -705,7 +722,13 @@ mod tests {
         config.theme.name = "catppuccin".into();
         config.theme.transparency = true;
 
-        apply_config_reload(&handler, &parser, &config).expect("config reload applies");
+        apply_config_reload(
+            &handler,
+            &parser,
+            &config,
+            &OverlaySender::detached_for_test(),
+        )
+        .expect("config reload applies");
 
         let h = handler.lock().unwrap();
         assert!(

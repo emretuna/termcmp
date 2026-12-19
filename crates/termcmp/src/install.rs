@@ -23,6 +23,9 @@ const DEFAULT_CONFIG_TOML: &str = "\
 # delay_ms = 150
 # auto_trigger = true  # Set to false to disable all automatic triggers (manual keybinding only)
 
+# [input]
+# escape_timeout_ms = 25  # How long a partial escape sequence may wait before being flushed literally; clamped to [5, 200]
+
 # [popup]
 # max_visible = 10
 # borders = false  # Set to true to enable rounded borders around the popup
@@ -114,8 +117,8 @@ const DEFAULT_CONFIG_TOML: &str = "\
 
 # [experimental]
 # multi_terminal = false  # Deprecated no-op: unknown terminals now always run with the safe profile
-# agent_tracking = false  # unset (default): mirror inside tmux/herdr/tuios/rex/workmux so agent tracking sees the running agent, isolate on direct terminals so /dev/tty prompts and job control work; true mirrors everywhere (breaks /dev/tty password prompts); false isolates everywhere
-# session_isolation = true  # Legacy alias (inverted): false == agent_tracking = true; true == agent_tracking = false. agent_tracking wins when both are set; unset leaves the per-topology default.
+# agent_tracking = true  # unset (default): isolated everywhere (tmux/herdr/tuios/rex/workmux included) so /dev/tty password prompts and job control work; true mirrors the foreground process group for multiplexer agent tracking (breaks /dev/tty password prompts); false isolates explicitly
+# session_isolation = true  # Legacy alias (inverted): false == agent_tracking = true; true == agent_tracking = false. agent_tracking wins when both are set; unset leaves the isolated default.
 ";
 
 pub(crate) const INIT_BEGIN: &str = "# >>> termcmp initialize >>>";

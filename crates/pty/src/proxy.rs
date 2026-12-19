@@ -1,5 +1,5 @@
 use std::ffi::{OsStr, OsString};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
@@ -15,8 +15,10 @@ use config::TermcmpConfig;
 use overlay::{parse_style, PopupTheme};
 
 use crate::config_watch::spawn_config_watcher;
-use crate::handler::{InputHandler, Keybindings, OverlayWriteTicket, ShellKind, TriggerPrepared};
-use crate::input::KeyParser;
+use crate::handler::{
+    compute_trigger, InputHandler, Keybindings, OverlayWriteTicket, ShellKind, TriggerPrepared,
+};
+use crate::input::{CprResponseFilter, KeyParser};
 use crate::resize::get_terminal_size;
 
 use crate::spawn::{open_pty_pair, spawn_shell_with_pty, PtyMaster};
@@ -78,6 +80,71 @@ fn inner_secure_input(fd: std::os::fd::RawFd) -> bool {
         return false;
     }
     (termios.c_lflag & libc::ECHO) == 0 && (termios.c_lflag & libc::ICANON) != 0
+}
+
+/// Whether the shell (not a foreground job) owns the tty.
+///
+/// Under isolation the inner PTY master's fg pgrp is the running command;
+/// under the opt-in mirror topology the outer tty's fg pgrp is mirrored onto
+/// inner jobs. `fg <= 0` means unknown (sessionless slave returns ENOTTY) —
+/// report `true` so the caller keeps the parsed path instead of forcing raw
+/// forwarding on every keystroke.
+fn shell_owns_foreground(
+    inner_master_fd: RawFd,
+    outer_fd: RawFd,
+    shell_pgid: libc::pid_t,
+    isolated: bool,
+) -> bool {
+    let fd = if isolated { inner_master_fd } else { outer_fd };
+    let fg = unsafe { libc::tcgetpgrp(fd) };
+    fg <= 0 || fg == shell_pgid
+}
+
+/// Termios of the inner tty when the proxy must synthesize ISIG signals,
+/// i.e. in the mirror topology with `ISIG` enabled. `None` under isolation
+/// (the kernel delivers INTR/QUIT/SUSP to the inner foreground pgrp) or when
+/// the tty cannot be read.
+fn isig_termios(inner_master_fd: RawFd, isolated: bool) -> Option<libc::termios> {
+    if isolated {
+        return None;
+    }
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(inner_master_fd, &mut termios) } == 0
+        && (termios.c_lflag & libc::ISIG) != 0
+    {
+        Some(termios)
+    } else {
+        None
+    }
+}
+
+/// Intercept INTR/QUIT/SUSP bytes and deliver the matching signal to the outer
+/// tty's foreground pgrp, forwarding everything else unchanged.
+///
+/// Only for the mirror topology, where the inner slave is not a controlling
+/// terminal and the kernel cannot signal the job. Never signals our own group:
+/// a stale foreground pgrp must not kill the proxy.
+fn filter_isig(bytes: &[u8], termios: &libc::termios, outer_fd: RawFd) -> Vec<u8> {
+    let proxy_pgrp = unsafe { libc::getpgrp() };
+    let signal_fg = |signal: libc::c_int| {
+        let fg_pgrp = unsafe { libc::tcgetpgrp(outer_fd) };
+        if fg_pgrp > 0 && fg_pgrp != proxy_pgrp {
+            unsafe { libc::kill(-fg_pgrp, signal) };
+        }
+    };
+    let mut filtered = Vec::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte == termios.c_cc[libc::VINTR] {
+            signal_fg(libc::SIGINT);
+        } else if byte == termios.c_cc[libc::VQUIT] {
+            signal_fg(libc::SIGQUIT);
+        } else if byte == termios.c_cc[libc::VSUSP] {
+            signal_fg(libc::SIGTSTP);
+        } else {
+            filtered.push(byte);
+        }
+    }
+    filtered
 }
 
 /// Run the PTY proxy event loop. This is the main entry point for the proxy.
@@ -151,7 +218,7 @@ pub async fn run_proxy(
     // Topology is fixed at spawn (see `spawn_shell_with_pty`) and everything
     // below that depends on it reads this. Read once — the flag requires a
     // restart, so the config watcher must not change it mid-run.
-    let isolated = effective_isolation(&config.experimental, terminal_profile.is_multiplexer());
+    let isolated = effective_isolation(&config.experimental);
     // fish 4.x hard-exits without a controlling terminal ("No TTY for
     // interactive shell"). The macOS ttyshim interposes tcgetpgrp, but no
     // Linux equivalent exists. Never break the shell: keep isolation and
@@ -166,13 +233,21 @@ pub async fn run_proxy(
     } else {
         isolated
     };
+    if !isolated {
+        tracing::warn!(
+            "agent_tracking mirror topology active: /dev/tty prompts share the outer tty; \
+             set agent_tracking = false for password prompts"
+        );
+    }
     // Foreground pgrp that owned the outer tty before we started (the user's
     // shell). We mirror child pgrps while running and MUST restore this on
     // exit — otherwise our termios restore happens as a background pgrp and
-    // the kernel SIGTTOU-stops us mid-teardown. Under isolation the inner
-    // shell has its own session, so the outer tty's fg pgrp is never ours to
-    // move (and `TIOCSPGRP` onto an inner pgrp fails EINVAL) — no mirror, no
-    // restore, and nothing to restore to.
+    // the kernel SIGTTOU-stops us mid-teardown. Mirroring is opt-in
+    // (`agent_tracking = true`, or the legacy `session_isolation = false`):
+    // under the default isolated topology the inner shell has its own
+    // session, so the outer tty's fg pgrp is never ours to move (and
+    // `TIOCSPGRP` onto an inner pgrp fails EINVAL) — no mirror, no restore,
+    // and nothing to restore to.
     let initial_outer_fg = if isolated {
         None
     } else {
@@ -197,6 +272,9 @@ pub async fn run_proxy(
     // Spawn shell with dup2 to inner slave (own session under isolation)
     let mut child = spawn_shell_with_pty(shell, args, slave_fd.as_raw_fd(), isolated)?;
     let shell_pid = child.id() as libc::pid_t;
+    // Shell pgrp: the prompt's owner under both topologies (setsid/setpgid
+    // both make the shell a group leader). Used by the popup gate and Task A.
+    let shell_pgid = shell_pid;
 
     drop(slave_fd); // Parent must not hold slave
 
@@ -300,7 +378,11 @@ pub async fn run_proxy(
             // The blocklist needs the tty whose fg pgrp is the running
             // command. Under isolation that is the inner master; fd 0's fg
             // pgrp is the proxy itself.
-            .with_inner_tty_fd(inner_master_fd);
+            .with_inner_tty_fd(inner_master_fd)
+            // Popup-gate foreground pgrp: the inner master under isolation;
+            // fd 0 (outer tty) under the opt-in mirror, where ForegroundMirror
+            // points it at inner jobs.
+            .with_foreground_tty_fd(isolated.then_some(inner_master_fd), Some(shell_pgid));
 
         let (async_providers, ask_ai) = build_providers(config, shell_kind);
         for provider in async_providers {
@@ -315,10 +397,21 @@ pub async fn run_proxy(
         Arc::new(Mutex::new(h))
     };
 
+    // Single writer thread for all overlay bytes: rendering tasks enqueue and
+    // move on, so a slow terminal write never holds the handler mutex or the
+    // input path.
+    let overlay_writer = OverlayWriter::start(Arc::clone(&handler));
+    let overlay_sender = overlay_writer.sender();
+
     // Config hot-reload: watch config.toml for changes
     let config_watcher_handle = if let Some(config_dir) = config::config_dir() {
         let config_path = config_dir.join("config.toml");
-        match spawn_config_watcher(config_path, Arc::clone(&handler), Arc::clone(&parser)) {
+        match spawn_config_watcher(
+            config_path,
+            Arc::clone(&handler),
+            Arc::clone(&parser),
+            overlay_sender.clone(),
+        ) {
             Ok(handle) => Some(handle),
             Err(e) => {
                 tracing::warn!("failed to start config watcher: {e}");
@@ -331,9 +424,15 @@ pub async fn run_proxy(
 
     // Debounce task: fires suggestions after a typing pause
     let debounce_notify = Arc::new(Notify::new());
+    // Wakes the debounce loop immediately (manual trigger, CWD/env change,
+    // resolved pending trigger) instead of waiting out the typing pause.
+    let immediate_trigger_notify = Arc::new(Notify::new());
     let delay_ms = config.trigger.delay_ms;
 
-    let debounce_handle = if delay_ms > 0 {
+    // Always spawn the debounce loop: with `delay_ms = 0` it fires on the
+    // next tick, and it is now the single place trigger work happens (Task B
+    // and Task A only notify it).
+    let debounce_handle = {
         let notify = Arc::clone(&debounce_notify);
         let handler_d = Arc::clone(&handler);
         let parser_d = Arc::clone(&parser);
@@ -341,11 +440,19 @@ pub async fn run_proxy(
             .lock()
             .map(|h| h.delay_ms_atomic())
             .unwrap_or_else(|_| Arc::new(std::sync::atomic::AtomicU64::new(delay_ms)));
+        let overlay_for_debounce = overlay_sender.clone();
+        let immediate_for_debounce = Arc::clone(&immediate_trigger_notify);
         Some(tokio::spawn(async move {
-            debounce_loop(notify, handler_d, parser_d, delay_atomic).await;
+            debounce_loop(
+                notify,
+                handler_d,
+                parser_d,
+                delay_atomic,
+                overlay_for_debounce,
+                immediate_for_debounce,
+            )
+            .await;
         }))
-    } else {
-        None
     };
 
     // Task E: dynamic merge loop — renders script generator results when shell is idle.
@@ -365,8 +472,15 @@ pub async fn run_proxy(
     };
     let handler_for_merge = Arc::clone(&handler);
     let parser_for_merge = Arc::clone(&parser);
+    let overlay_for_merge = overlay_sender.clone();
     let merge_handle = tokio::spawn(async move {
-        dynamic_merge_loop(dynamic_notify, handler_for_merge, parser_for_merge).await;
+        dynamic_merge_loop(
+            dynamic_notify,
+            handler_for_merge,
+            parser_for_merge,
+            overlay_for_merge,
+        )
+        .await;
     });
 
     let feedback_notify = {
@@ -380,8 +494,9 @@ pub async fn run_proxy(
         h.feedback_tick_notify()
     };
     let handler_for_feedback = Arc::clone(&handler);
+    let overlay_for_feedback = overlay_sender.clone();
     let feedback_handle = tokio::spawn(async move {
-        feedback_tick_loop(feedback_notify, handler_for_feedback).await;
+        feedback_tick_loop(feedback_notify, handler_for_feedback, overlay_for_feedback).await;
     });
 
     // Detail-box debounce loop: re-renders the popup after the
@@ -401,8 +516,15 @@ pub async fn run_proxy(
     };
     let handler_for_detail = Arc::clone(&handler);
     let parser_for_detail = Arc::clone(&parser);
+    let overlay_for_detail = overlay_sender.clone();
     let detail_handle = tokio::spawn(async move {
-        detail_redraw_loop(detail_notify, handler_for_detail, parser_for_detail).await;
+        detail_redraw_loop(
+            detail_notify,
+            handler_for_detail,
+            parser_for_detail,
+            overlay_for_detail,
+        )
+        .await;
     });
 
     // Match-mode flash timer: when a toggle arms a footer flash, this task
@@ -416,8 +538,15 @@ pub async fn run_proxy(
     };
     let handler_for_flash = Arc::clone(&handler);
     let parser_for_flash = Arc::clone(&parser);
+    let overlay_for_flash = overlay_sender.clone();
     let flash_handle = tokio::spawn(async move {
-        mode_flash_loop(flash_notify, handler_for_flash, parser_for_flash).await;
+        mode_flash_loop(
+            flash_notify,
+            handler_for_flash,
+            parser_for_flash,
+            overlay_for_flash,
+        )
+        .await;
     });
 
     // Channel to signal that one of the I/O tasks has finished
@@ -430,68 +559,119 @@ pub async fn run_proxy(
     let parser_for_stdin = Arc::clone(&parser);
     let handler_for_stdin = Arc::clone(&handler);
     let inner_fd_stdin = inner_master_fd;
+    let escape_timeout = Duration::from_millis(config.input.escape_timeout_ms);
+    let immediate_for_stdin = Arc::clone(&immediate_trigger_notify);
+    let overlay_for_stdin = overlay_sender.clone();
     let stdin_handle = tokio::task::spawn_blocking(move || {
         let mut reader_stream = reader_stream;
         let mut buf = [0u8; 4096];
         let mut key_parser = KeyParser::new();
+        let mut cpr_filter = CprResponseFilter::default();
+        // Whether the previous batch took the raw-forwarding path, so the
+        // parsed→raw transition can retire stale Shell CPR entries once.
+        let mut was_raw = false;
         'stdin: loop {
-            let n = match reader_stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                    continue;
-                }
-                Err(_) => break,
-            };
-            // When a TUI app owns the alt screen (nvim, btop, etc.), or the
-            // inner PTY is in secure input (password prompt: sudo/su/passwd/SSH
-            // passphrase/`read -s`/`stty -echo` + reader), forward stdin bytes
-            // verbatim — no parsing, no interception. Kitty CSI u sequences
-            // must reach the app unmodified; re-encoding them as legacy bytes
-            // corrupts TUI input. Secure input is polled directly (not via the
-            // parser flag Task B publishes) so keystrokes in the race window
-            // between echo-off onset and Task B's flag update are still
-            // forwarded byte-for-byte.
-            let in_alt = match parser_for_stdin.lock() {
-                Ok(p) => p.state().in_alt_screen(),
-                Err(_) => false,
-            };
-            // Fail closed: a transient `tcgetattr` error keeps the parsed path.
-            let in_secure = inner_secure_input(inner_fd_stdin);
-            if in_alt || in_secure {
-                let mut raw = key_parser.drain_pending();
-                raw.extend_from_slice(&buf[..n]);
-                if !raw.is_empty() {
-                    match pty_writer.lock() {
-                        Ok(mut w) => {
-                            if write_pty_or_shutdown(
-                                w.as_mut(),
-                                &raw,
-                                "forward raw input in alt screen or secure input",
-                            )
-                            .is_err()
-                            {
+            // Each outer iteration handles one batch: a read chunk, or held
+            // bytes flushed by the escape timeout.
+            let keys = loop {
+                let n = match reader_stream.read(&mut buf) {
+                    Ok(0) => break 'stdin,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        // A held lone ESC / partial CSI must not stall the next
+                        // keystroke forever: flush it once the timeout elapses.
+                        let expired = key_parser.flush_expired(escape_timeout);
+                        if expired.is_empty() {
+                            continue;
+                        }
+                        break expired;
+                    }
+                    Err(_) => break 'stdin,
+                };
+                // Forward stdin verbatim whenever the shell prompt is not the
+                // thing reading it: a TUI owns the alt screen (nvim, btop), the
+                // inner PTY is in secure input (password prompt: sudo/su/passwd/
+                // SSH passphrase/`read -s`/`stty -echo` + reader), the parser is
+                // not at a prompt, or a foreground job owns the tty. No parsing,
+                // no interception: Kitty CSI u sequences, control chars, and
+                // `/dev/tty` reads must reach the app unmodified. Secure input and
+                // foreground pgrp are polled directly (not via the parser flag
+                // Task B publishes) so keystrokes in the race window between
+                // echo-off/pgrp-switch onset and Task B's flag update are still
+                // forwarded byte-for-byte.
+                let (in_alt, in_prompt) = match parser_for_stdin.lock() {
+                    Ok(p) => (p.state().in_alt_screen(), p.state().in_prompt()),
+                    Err(_) => (false, false),
+                };
+                // Fail closed: a transient `tcgetattr` error keeps the parsed path.
+                let in_secure = inner_secure_input(inner_fd_stdin);
+                let raw_input = in_alt
+                    || in_secure
+                    || !in_prompt
+                    || !shell_owns_foreground(inner_master_fd, outer_fd, shell_pgid, isolated);
+                if raw_input {
+                    let mut raw = key_parser.drain_pending();
+                    raw.extend_from_slice(&buf[..n]);
+                    // Keep CPR ownership aligned while bypassing the key
+                    // parser: strip responses we requested, keep the shell's.
+                    // Entering raw mode retires stale Shell entries left by
+                    // the app that owned the tty before.
+                    let filtered = match parser_for_stdin.lock() {
+                        Ok(mut p) => {
+                            let state = p.state_mut();
+                            if !was_raw {
+                                state.clear_shell_cprs();
+                            }
+                            cpr_filter.filter(state, &raw)
+                        }
+                        Err(_) => raw,
+                    };
+                    // Mirror topology: the kernel cannot deliver INTR/QUIT/
+                    // SUSP to the job (the inner slave is not its controlling
+                    // terminal), so synthesize them from the raw bytes too.
+                    let filtered = match isig_termios(inner_master_fd, isolated) {
+                        Some(termios) => filter_isig(&filtered, &termios, outer_fd),
+                        None => filtered,
+                    };
+                    was_raw = true;
+                    if !filtered.is_empty() {
+                        match pty_writer.lock() {
+                            Ok(mut w) => {
+                                if write_pty_or_shutdown(
+                                    w.as_mut(),
+                                    &filtered,
+                                    "forward raw input outside the shell prompt",
+                                )
+                                .is_err()
+                                {
+                                    break 'stdin;
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!("pty_writer mutex poisoned in stdin task: {e}");
                                 break 'stdin;
                             }
                         }
-                        Err(e) => {
-                            tracing::warn!("pty_writer mutex poisoned in stdin task: {e}");
-                            break 'stdin;
-                        }
                     }
+                    continue;
                 }
-                continue;
-            }
-            let keys = key_parser.parse(&buf[..n]);
+                was_raw = false;
+                // A raw chunk may have left a partial sequence in the CPR
+                // filter; re-parse it in order with this chunk instead of
+                // letting it prepend a future raw read.
+                let mut combined = cpr_filter.drain_pending();
+                combined.extend_from_slice(&buf[..n]);
+                break key_parser.parse_inputs(&combined);
+            };
             for key in &keys {
                 // CPR (Cursor Position Report) responses arrive here
                 // from the real terminal. If we sent the request, consume
 
                 // it for cursor sync. Otherwise forward it through the
                 // PTY so programs like atuin/crossterm receive it.
-                if let crate::input::KeyEvent::CursorPositionReport(row, col) = key {
+                if let crate::input::KeyEvent::CursorPositionReport(row, col) = &key.event {
                     let action = {
                         let mut p = match parser_for_stdin.lock() {
                             Ok(p) => p,
@@ -628,12 +808,12 @@ pub async fn run_proxy(
                                 col = c,
                                 "CPR response with empty queue — forwarding defensively"
                             );
-                            let cpr = format!("\x1b[{r};{c}R");
+                            // Forward the original bytes, not a re-encoding.
                             match pty_writer.lock() {
                                 Ok(mut w) => {
                                     if write_pty_or_shutdown(
                                         w.as_mut(),
-                                        cpr.as_bytes(),
+                                        &key.raw,
                                         "forward defensive CPR response",
                                     )
                                     .is_err()
@@ -663,17 +843,10 @@ pub async fn run_proxy(
                             break 'stdin;
                         }
                     };
-                    let outcome = h.process_key(key, &parser_for_stdin, &mut render_buf);
+                    let outcome = h.process_key_input(key, &parser_for_stdin, &mut render_buf);
                     (outcome, h.overlay_write_ticket())
                 };
-                if !render_buf.is_empty() {
-                    if let Err(e) =
-                        write_overlay_if_current(&handler_for_stdin, render_ticket, &render_buf)
-                    {
-                        tracing::debug!("Task A overlay write/flush failed: {e}");
-                        break 'stdin;
-                    }
-                }
+                overlay_for_stdin.enqueue(render_ticket, render_buf);
                 match outcome {
                     crate::handler::KeyOutcome::ProviderAction { command, execute } => {
                         spawn_provider_action(
@@ -690,6 +863,9 @@ pub async fn run_proxy(
                             &parser_for_stdin,
                             Arc::clone(&pty_writer),
                         );
+                    }
+                    crate::handler::KeyOutcome::TriggerRequested => {
+                        immediate_for_stdin.notify_one();
                     }
                     crate::handler::KeyOutcome::Forward(forward) => {
                         if !forward.is_empty() {
@@ -712,30 +888,9 @@ pub async fn run_proxy(
                                 && (termios.c_lflag & libc::ISIG) != 0;
 
                             if has_isig {
-                                // Filter out signal characters and send signals
-                                let mut filtered = Vec::with_capacity(forward.len());
-                                for &byte in &forward {
-                                    if byte == termios.c_cc[libc::VINTR] {
-                                        // Send SIGINT to foreground pgrp
-                                        let fg_pgrp = unsafe { libc::tcgetpgrp(outer_fd) };
-                                        if fg_pgrp > 0 {
-                                            unsafe { libc::kill(-fg_pgrp, libc::SIGINT) };
-                                        }
-                                    } else if byte == termios.c_cc[libc::VQUIT] {
-                                        let fg_pgrp = unsafe { libc::tcgetpgrp(outer_fd) };
-                                        if fg_pgrp > 0 {
-                                            unsafe { libc::kill(-fg_pgrp, libc::SIGQUIT) };
-                                        }
-                                    } else if byte == termios.c_cc[libc::VSUSP] {
-                                        let fg_pgrp = unsafe { libc::tcgetpgrp(outer_fd) };
-                                        if fg_pgrp > 0 {
-                                            unsafe { libc::kill(-fg_pgrp, libc::SIGTSTP) };
-                                        }
-                                    } else {
-                                        // Not a signal character, forward it
-                                        filtered.push(byte);
-                                    }
-                                }
+                                // Signal chars go to the foreground pgrp; the
+                                // rest is forwarded byte-for-byte.
+                                let filtered = filter_isig(&forward, &termios, outer_fd);
 
                                 // Forward non-signal bytes
                                 if !filtered.is_empty() {
@@ -794,7 +949,9 @@ pub async fn run_proxy(
     let parser_for_stdout = Arc::clone(&parser);
     let handler_for_stdout = Arc::clone(&handler);
     let debounce_notify_b = Arc::clone(&debounce_notify);
+    let immediate_trigger_notify_b = Arc::clone(&immediate_trigger_notify);
     let inner_fd_stdout = inner_master_fd;
+    let overlay_for_stdout = overlay_sender.clone();
     let stdout_handle = tokio::task::spawn_blocking(move || {
         let mut buf = [0u8; 8192];
         let mut pending_trigger = PendingTrigger::new();
@@ -1007,14 +1164,7 @@ pub async fn run_proxy(
                         h.dismiss(&mut cleanup);
                         h.overlay_write_ticket()
                     };
-                    if !cleanup.is_empty() {
-                        if let Err(e) =
-                            write_overlay_if_current(&handler_for_stdout, cleanup_ticket, &cleanup)
-                        {
-                            tracing::debug!("Task B alt-screen cleanup write failed: {e}");
-                            break;
-                        }
-                    }
+                    overlay_for_stdout.enqueue(cleanup_ticket, cleanup);
                 }
             }
             // Drain secure_input_changed: if a password reader just entered
@@ -1039,7 +1189,11 @@ pub async fn run_proxy(
                 };
                 if secure_changed
                     && in_secure
-                    && !dismiss_for_secure_input(&parser_for_stdout, &handler_for_stdout)
+                    && !dismiss_for_secure_input(
+                        &parser_for_stdout,
+                        &handler_for_stdout,
+                        &overlay_for_stdout,
+                    )
                 {
                     break;
                 }
@@ -1082,14 +1236,7 @@ pub async fn run_proxy(
                         h.invalidate_inflight_generations();
                         h.overlay_write_ticket()
                     };
-                    if !cleanup.is_empty() {
-                        if let Err(e) =
-                            write_overlay_if_current(&handler_for_stdout, cleanup_ticket, &cleanup)
-                        {
-                            tracing::debug!("Task B prompt-change cleanup write failed: {e}");
-                            break;
-                        }
-                    }
+                    overlay_for_stdout.enqueue(cleanup_ticket, cleanup);
                 }
             }
 
@@ -1109,7 +1256,7 @@ pub async fn run_proxy(
             };
 
             if buffer_dirty {
-                let mut render_buf = Vec::new();
+                let render_buf = Vec::new();
                 let render_ticket = {
                     let mut h = match handler_for_stdout.lock() {
                         Ok(h) => h,
@@ -1134,7 +1281,7 @@ pub async fn run_proxy(
                     match action {
                         BufferDirtyAction::Immediate(Action::Trigger) => {
                             pending_trigger.clear_for_supersede("immediate Trigger");
-                            h.trigger(&parser_for_stdout, &mut render_buf);
+                            immediate_trigger_notify_b.notify_one();
                         }
                         BufferDirtyAction::Immediate(Action::Debounce) => {
                             pending_trigger.clear_for_supersede("immediate Debounce");
@@ -1149,18 +1296,11 @@ pub async fn run_proxy(
                     }
                     h.overlay_write_ticket()
                 };
-                if !render_buf.is_empty() {
-                    if let Err(e) =
-                        write_overlay_if_current(&handler_for_stdout, render_ticket, &render_buf)
-                    {
-                        tracing::debug!("Task B overlay write/flush failed: {e}");
-                        break;
-                    }
-                }
+                overlay_for_stdout.enqueue(render_ticket, render_buf);
             }
 
             if pending_trigger.is_pending() && !buffer_pending_display {
-                let mut render_buf = Vec::new();
+                let render_buf = Vec::new();
                 let render_ticket = {
                     let mut h = match handler_for_stdout.lock() {
                         Ok(h) => h,
@@ -1176,7 +1316,7 @@ pub async fn run_proxy(
                     );
                     match resolved {
                         Some(Action::Trigger) => {
-                            h.trigger(&parser_for_stdout, &mut render_buf);
+                            immediate_trigger_notify_b.notify_one();
                         }
                         Some(Action::Debounce) => {
                             debounce_notify_b.notify_one();
@@ -1185,14 +1325,7 @@ pub async fn run_proxy(
                     }
                     h.overlay_write_ticket()
                 };
-                if !render_buf.is_empty() {
-                    if let Err(e) =
-                        write_overlay_if_current(&handler_for_stdout, render_ticket, &render_buf)
-                    {
-                        tracing::debug!("Task B deferred overlay write/flush failed: {e}");
-                        break;
-                    }
-                }
+                overlay_for_stdout.enqueue(render_ticket, render_buf);
             }
 
             // CD/env chaining: trigger suggestions on CWD or exported env changes,
@@ -1230,27 +1363,15 @@ pub async fn run_proxy(
             }
 
             if cwd_dirty || shell_env_dirty {
-                let mut render_buf = Vec::new();
-                let render_ticket = {
-                    let mut h = match handler_for_stdout.lock() {
-                        Ok(h) => h,
-                        Err(e) => {
-                            tracing::warn!("handler mutex poisoned in stdout task: {e}");
-                            break;
-                        }
-                    };
-                    if h.auto_trigger_enabled() {
-                        h.trigger(&parser_for_stdout, &mut render_buf);
-                    }
-                    h.overlay_write_ticket()
-                };
-                if !render_buf.is_empty() {
-                    if let Err(e) =
-                        write_overlay_if_current(&handler_for_stdout, render_ticket, &render_buf)
-                    {
-                        tracing::debug!("Task B overlay write/flush failed: {e}");
+                let auto = match handler_for_stdout.lock() {
+                    Ok(h) => h.auto_trigger_enabled(),
+                    Err(e) => {
+                        tracing::warn!("handler mutex poisoned in stdout task: {e}");
                         break;
                     }
+                };
+                if auto {
+                    immediate_trigger_notify_b.notify_one();
                 }
             }
 
@@ -1268,14 +1389,7 @@ pub async fn run_proxy(
                     h.try_merge_dynamic(&parser_for_stdout, &mut render_buf);
                     h.overlay_write_ticket()
                 };
-                if !render_buf.is_empty() {
-                    if let Err(e) =
-                        write_overlay_if_current(&handler_for_stdout, render_ticket, &render_buf)
-                    {
-                        tracing::debug!("Task B overlay write/flush failed: {e}");
-                        break;
-                    }
-                }
+                overlay_for_stdout.enqueue(render_ticket, render_buf);
             }
         }
         let _ = pty_shutdown.try_send(());
@@ -1291,7 +1405,7 @@ pub async fn run_proxy(
     // pgrp cannot be pointed at inner jobs (TIOCSPGRP on an inner pgrp returns
     // EINVAL) and there is nothing to mirror. Isolation keeps /dev/tty
     // password prompts and job control working.
-    let shell_pgid = child.id() as libc::pid_t;
+    // shell_pgid resolved above (the shell's pgrp never changes).
     let mut mirror =
         (!isolated).then(|| crate::topology::ForegroundMirror::new(outer_fd, shell_pgid));
     if let Some(m) = &mut mirror {
@@ -1317,14 +1431,13 @@ pub async fn run_proxy(
         signal(SignalKind::window_change()).context("failed to register SIGWINCH handler")?;
     let mut sigterm =
         signal(SignalKind::terminate()).context("failed to register SIGTERM handler")?;
+    let mut sigint =
+        signal(SignalKind::interrupt()).context("failed to register SIGINT handler")?;
     let mut sighup = signal(SignalKind::hangup()).context("failed to register SIGHUP handler")?;
-    // SIGINT: in raw mode Ctrl+C arrives as a 0x03 byte on stdin (forwarded
-    // to the PTY by Task A), so this handler only fires for an out-of-band
-    // `kill -INT`. Route it through the same graceful shutdown as
-    // SIGTERM/SIGHUP so RawModeGuard restores the terminal.
-    // Supervisor ignores SIGINT/SIGQUIT/SIGTSTP — these are synthesized to
-    // children by Task A via kill(). Out-of-band signals to the supervisor
-    // are dropped; only SIGTERM/SIGHUP trigger shutdown.
+    // In raw mode Ctrl+C arrives as a 0x03 byte on stdin (forwarded to the
+    // PTY by Task A), so these handlers only fire for out-of-band signals.
+    // All three route through the same graceful shutdown so RawModeGuard
+    // restores the terminal.
     let mut sigchld = signal(SignalKind::child()).context("failed to register SIGCHLD handler")?;
     let mut mirror_tick = tokio::time::interval(Duration::from_millis(100));
 
@@ -1344,6 +1457,11 @@ pub async fn run_proxy(
                 tracing::debug!("I/O task finished, shutting down");
                 break;
             }
+            _ = sigint.recv() => {
+                tracing::info!("received SIGINT, shutting down");
+                signal_shutdown = true;
+                break;
+            }
             _ = sigterm.recv() => {
                 tracing::info!("received SIGTERM, shutting down");
                 signal_shutdown = true;
@@ -1355,18 +1473,18 @@ pub async fn run_proxy(
                 break;
             }
             _ = sigchld.recv() => {
-                // Reap zombies and update mirror
+                // Reap only our direct children: the shell and the tty reader.
+                // Shell-completion/zoxide helpers are reaped by their own
+                // Child handles, and `waitpid(-1)` would steal their status.
                 unsafe {
                     let mut status: libc::c_int = 0;
-                    let mut pid: libc::pid_t;
-                    while {
-                        pid = libc::waitpid(-1, &mut status, libc::WNOHANG);
-                        pid > 0
-                    } {
-                        if pid == shell_pid {
-                            shell_dead = true;
-                            shell_status = Some(status);
-                        }
+                    if libc::waitpid(shell_pid, &mut status, libc::WNOHANG) == shell_pid {
+                        shell_dead = true;
+                        shell_status = Some(status);
+                    }
+                    if let Some(pid) = reader_pid {
+                        let mut reader_status: libc::c_int = 0;
+                        libc::waitpid(pid as libc::pid_t, &mut reader_status, libc::WNOHANG);
                     }
                 }
                 // Update foreground mirror — but never after the shell died:
@@ -1416,7 +1534,7 @@ pub async fn run_proxy(
                             false
                         }
                     };
-                    if changed && in_secure && !dismiss_for_secure_input(&parser, &handler) {
+                    if changed && in_secure && !dismiss_for_secure_input(&parser, &handler, &overlay_sender) {
                         break;
                     }
                 }
@@ -1430,6 +1548,17 @@ pub async fn run_proxy(
                         // deliver SIGWINCH to the inner fg pgrp automatically.
                         if let Err(e) = master.resize(outer.rows, outer.cols) {
                             tracing::debug!("inner PTY size reconciliation failed: {e}");
+                        }
+                        // Apps that already handled the early outer-tty
+                        // SIGWINCH (sent by the terminal before we updated the
+                        // inner winsize) must re-read the new geometry: send
+                        // another one to the foreground job after the resize.
+                        if let Some(m) = &mirror {
+                            if let Some(fg) = m.current_fg() {
+                                if fg > 0 {
+                                    unsafe { libc::kill(-fg, libc::SIGWINCH) };
+                                }
+                            }
                         }
                         // Update parser screen dimensions and dismiss a visible popup so a
                         // size change detected by polling (SIGWINCH is delivered to the inner
@@ -1455,16 +1584,8 @@ pub async fn run_proxy(
                                 None
                             }
                         };
-                        if !render_buf.is_empty() {
-                            let Some(render_ticket) = render_ticket else {
-                                continue;
-                            };
-                            if let Err(e) =
-                                write_overlay_if_current(&handler, render_ticket, &render_buf)
-                            {
-                                tracing::debug!("mirror resize overlay write/flush failed: {e}");
-                                break;
-                            }
+                        if let Some(render_ticket) = render_ticket {
+                            overlay_sender.enqueue(render_ticket, render_buf);
                         }
                     }
                     (Err(e), _) | (_, Err(e)) => {
@@ -1514,16 +1635,8 @@ pub async fn run_proxy(
                                 None
                             }
                         };
-                        if !render_buf.is_empty() {
-                            let Some(render_ticket) = render_ticket else {
-                                continue;
-                            };
-                            if let Err(e) =
-                                write_overlay_if_current(&handler, render_ticket, &render_buf)
-                            {
-                                tracing::debug!("signal overlay write/flush failed: {e}");
-                                break;
-                            }
+                        if let Some(render_ticket) = render_ticket {
+                            overlay_sender.enqueue(render_ticket, render_buf);
                         }
                     }
                     Err(e) => {
@@ -1547,15 +1660,20 @@ pub async fn run_proxy(
     // Signal the fork_reader child: it otherwise exits only on tty EOF or
     // EPIPE-on-write, so without this it outlives proxy shutdown (EIO-looping
     // forever on a dead tty). Best-effort — it may already be gone (ESRCH).
-    // The reader does not ignore SIGTERM, so this terminates it.
+    // It ignores the catchable signals a mirrored foreground group can
+    // receive, so SIGKILL is the only reliable teardown.
     if let Some(pid) = reader_pid {
         unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
         }
     }
     if let Some(h) = config_watcher_handle {
         h.shutdown();
     }
+
+    // Flush queued overlay bytes and join the writer before the terminal is
+    // restored, so popup cleanup lands while raw mode is still active.
+    overlay_writer.shutdown();
 
     // Note: we do NOT clean up `tmux setenv TERMCMP_ACTIVE` on exit.
     // Multiple panes share the session env, so the first pane to exit would
@@ -1988,6 +2106,9 @@ fn write_pty_or_shutdown(
         })
 }
 
+/// Test-only helper: write overlay bytes straight to stdout through the
+/// ownership gate. Production paths enqueue on [`OverlayWriter`] instead.
+#[cfg(test)]
 pub(crate) fn write_overlay_if_current(
     handler: &Arc<Mutex<InputHandler>>,
     ticket: OverlayWriteTicket,
@@ -2012,6 +2133,7 @@ pub(crate) fn write_overlay_if_current(
 fn dismiss_for_secure_input(
     parser: &Arc<Mutex<TerminalParser>>,
     handler: &Arc<Mutex<InputHandler>>,
+    overlay: &OverlaySender,
 ) -> bool {
     match parser.lock() {
         Ok(mut p) => p.state_mut().clear_command_buffer(),
@@ -2034,12 +2156,7 @@ fn dismiss_for_secure_input(
         h.reset_input_model();
         h.overlay_write_ticket()
     };
-    if !cleanup.is_empty() {
-        if let Err(e) = write_overlay_if_current(handler, cleanup_ticket, &cleanup) {
-            tracing::debug!("secure-input cleanup write failed: {e}");
-            return false;
-        }
-    }
+    overlay.enqueue(cleanup_ticket, cleanup);
     true
 }
 
@@ -2053,35 +2170,210 @@ fn write_overlay_if_current_using(
         return Ok(OverlayWriteOutcome::Empty);
     }
 
-    let mut h = match handler.lock() {
-        Ok(h) => h,
-        Err(e) => {
-            tracing::warn!("overlay write skipped (handler lock poisoned): {e}");
-            return Err(std::io::Error::other(format!(
-                "handler lock poisoned during overlay write: {e}"
-            )));
+    {
+        let mut h = match handler.lock() {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!("overlay write skipped (handler lock poisoned): {e}");
+                return Err(std::io::Error::other(format!(
+                    "handler lock poisoned during overlay write: {e}"
+                )));
+            }
+        };
+        if h.output_epoch() != ticket.epoch {
+            tracing::trace!(
+                render_epoch = ticket.epoch,
+                current_epoch = h.output_epoch(),
+                "dropping stale overlay render"
+            );
+            h.discard_overlay_ownership_after_stale_write(ticket);
+            return Ok(OverlayWriteOutcome::Stale);
         }
-    };
-    if h.output_epoch() != ticket.epoch {
-        tracing::trace!(
-            render_epoch = ticket.epoch,
-            current_epoch = h.output_epoch(),
-            "dropping stale overlay render"
-        );
-        h.discard_overlay_ownership_after_stale_write(ticket);
-        return Ok(OverlayWriteOutcome::Stale);
+        // Deliberately drop the guard before touching stdout: a blocked
+        // terminal write must never hold the input handler hostage.
     }
 
     match write_render_buf(render_buf) {
         Ok(()) => {
-            h.commit_overlay_write(ticket);
-            drop(h);
+            match handler.lock() {
+                Ok(mut h) => h.commit_overlay_write(ticket),
+                Err(e) => tracing::warn!("overlay commit skipped (handler lock poisoned): {e}"),
+            }
             Ok(OverlayWriteOutcome::Written)
         }
         Err(e) => {
-            drop(h);
             tracing::debug!("overlay stdout write/flush failed: {e}");
             Err(e)
+        }
+    }
+}
+
+/// Bound on queued overlay writes. Cleanup bytes are small; a deep queue only
+/// happens when the terminal stops draining.
+const OVERLAY_QUEUE_CAP: usize = 256;
+
+#[derive(Default)]
+struct OverlayQueue {
+    entries: std::collections::VecDeque<(OverlayWriteTicket, Vec<u8>)>,
+    closed: bool,
+}
+
+/// Cloneable producer side of [`OverlayWriter`].
+#[derive(Clone)]
+pub(crate) struct OverlaySender {
+    queue: Arc<(Mutex<OverlayQueue>, std::sync::Condvar)>,
+}
+
+impl OverlaySender {
+    /// Enqueue bytes for the writer thread. Never blocks on I/O.
+    ///
+    /// When the queue is full the oldest *render* entry is evicted; cleanup
+    /// entries are never dropped because losing them leaves stale popup
+    /// pixels on screen. If only cleanup entries remain, the new entry is
+    /// dropped.
+    fn enqueue(&self, ticket: OverlayWriteTicket, buf: Vec<u8>) {
+        if buf.is_empty() {
+            return;
+        }
+        let (lock, cvar) = &*self.queue;
+        let mut q = match lock.lock() {
+            Ok(q) => q,
+            Err(e) => {
+                tracing::warn!("overlay queue mutex poisoned: {e}");
+                return;
+            }
+        };
+        if q.closed {
+            return;
+        }
+        if q.entries.len() >= OVERLAY_QUEUE_CAP {
+            if let Some(pos) = q
+                .entries
+                .iter()
+                .position(|(ticket, _)| ticket.render_token.is_some())
+            {
+                q.entries.remove(pos);
+            }
+        }
+        if q.entries.len() >= OVERLAY_QUEUE_CAP {
+            tracing::debug!("overlay write queue full of cleanup bytes — dropping render");
+            return;
+        }
+        q.entries.push_back((ticket, buf));
+        cvar.notify_one();
+    }
+
+    /// Same result shape as [`write_overlay_if_current_using`] so existing
+    /// call sites keep their error plumbing: the write happens on the writer
+    /// thread, so this never returns an I/O error.
+    pub(crate) fn enqueue_outcome(
+        &self,
+        ticket: OverlayWriteTicket,
+        buf: Vec<u8>,
+    ) -> std::io::Result<OverlayWriteOutcome> {
+        self.enqueue(ticket, buf);
+        Ok(OverlayWriteOutcome::Written)
+    }
+
+    /// Sender with no writer thread, for tests that only exercise enqueueing.
+    #[cfg(test)]
+    pub(crate) fn detached_for_test() -> Self {
+        Self {
+            queue: Arc::new((
+                Mutex::new(OverlayQueue::default()),
+                std::sync::Condvar::new(),
+            )),
+        }
+    }
+}
+
+/// Owns the single thread that performs blocking overlay writes.
+///
+/// Producers hold [`OverlaySender`] clones and the thread owns the stdout
+/// path, so a slow terminal write can neither hold the handler mutex nor stall
+/// the input path.
+struct OverlayWriter {
+    sender: OverlaySender,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OverlayWriter {
+    fn start(handler: Arc<Mutex<InputHandler>>) -> Self {
+        let queue = Arc::new((
+            Mutex::new(OverlayQueue::default()),
+            std::sync::Condvar::new(),
+        ));
+        let sender = OverlaySender {
+            queue: Arc::clone(&queue),
+        };
+        let handle = std::thread::Builder::new()
+            .name("termcmp-overlay".into())
+            .spawn(move || overlay_writer_loop(queue, handler))
+            .expect("failed to spawn overlay writer thread");
+        Self {
+            sender,
+            handle: Some(handle),
+        }
+    }
+
+    fn sender(&self) -> OverlaySender {
+        self.sender.clone()
+    }
+
+    /// Flush queued bytes and join the writer thread. Later enqueues are
+    /// dropped; call after the rendering tasks have been stopped.
+    fn shutdown(mut self) {
+        {
+            let (lock, cvar) = &*self.sender.queue;
+            if let Ok(mut q) = lock.lock() {
+                q.closed = true;
+                cvar.notify_all();
+            }
+        }
+        if let Some(handle) = self.handle.take() {
+            if handle.join().is_err() {
+                tracing::warn!("overlay writer thread panicked");
+            }
+        }
+    }
+}
+
+fn overlay_writer_loop(
+    queue: Arc<(Mutex<OverlayQueue>, std::sync::Condvar)>,
+    handler: Arc<Mutex<InputHandler>>,
+) {
+    loop {
+        let entry = {
+            let (lock, cvar) = &*queue;
+            let mut q = match lock.lock() {
+                Ok(q) => q,
+                Err(e) => {
+                    tracing::warn!("overlay queue mutex poisoned; writer exiting: {e}");
+                    return;
+                }
+            };
+            loop {
+                if let Some(entry) = q.entries.pop_front() {
+                    break Some(entry);
+                }
+                if q.closed {
+                    break None;
+                }
+                q = match cvar.wait(q) {
+                    Ok(q) => q,
+                    Err(e) => {
+                        tracing::warn!("overlay queue condvar poisoned; writer exiting: {e}");
+                        return;
+                    }
+                };
+            }
+        };
+        let Some((ticket, buf)) = entry else { return };
+        if let Err(e) = write_overlay_if_current_using(&handler, ticket, &buf, |bytes| {
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(bytes).and_then(|()| stdout.flush())
+        }) {
+            tracing::debug!("overlay writer stdout write failed: {e}");
         }
     }
 }
@@ -2363,33 +2655,45 @@ async fn debounce_loop(
     handler: Arc<Mutex<InputHandler>>,
     parser: Arc<Mutex<TerminalParser>>,
     delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    overlay: OverlaySender,
+    immediate: Arc<Notify>,
 ) {
     loop {
         // Re-read the debounce window each cycle so a config change to
         // `trigger.delay_ms` takes effect without restarting this task.
         let delay =
             std::time::Duration::from_millis(delay_ms.load(std::sync::atomic::Ordering::Relaxed));
-        // Wait for first buffer change notification
-        notify.notified().await;
-
-        // Debounce: reset timer on every new notification
-        loop {
-            tokio::select! {
-                _ = notify.notified() => {
-                    continue;
-                }
-                _ = tokio::time::sleep(delay) => break,
+        // Wait for the first buffer change, but never park past an immediate
+        // request: a manual trigger on an unchanged buffer or a CWD/env change
+        // may arrive with no buffer change to wake us.
+        let mut immediate_fired = false;
+        tokio::select! {
+            _ = notify.notified() => {}
+            _ = immediate.notified() => {
+                immediate_fired = true;
             }
         }
 
-        // Timer expired — fire trigger with bounded-block support.
-        //
-        // Phase 1: run suggest_sync under the handler lock and paint sync-only
-        // results. If a high-priority async generator is pending and
-        // render_block_ms > 0, we get back a `NeedsBlock` variant carrying
-        // the channel receiver and sync geometry.
-        let mut render_buf = Vec::new();
-        let (prepared, render_ticket) = {
+        // Debounce: reset timer on every new notification. An immediate
+        // request (manual trigger, CWD/env change) skips the remaining wait.
+        if !immediate_fired {
+            loop {
+                tokio::select! {
+                    _ = notify.notified() => {
+                        continue;
+                    }
+                    _ = immediate.notified() => {
+                        immediate_fired = true;
+                        break;
+                    }
+                    _ = tokio::time::sleep(delay) => break,
+                }
+            }
+        }
+
+        // Phase 1: snapshot under the handler lock, compute off-lock, apply
+        // under the lock again. No suggestion work ever runs while holding it.
+        let (begin, render_ticket) = {
             let mut h = match handler.lock() {
                 Ok(h) => h,
                 Err(e) => {
@@ -2397,19 +2701,46 @@ async fn debounce_loop(
                     continue;
                 }
             };
-            if h.is_debounce_suppressed() || !h.auto_trigger_enabled() {
+            if h.is_debounce_suppressed() && !immediate_fired {
                 continue;
             }
-            let prepared = h.prepare_trigger_with_block(&parser, &mut render_buf);
-            (prepared, h.overlay_write_ticket())
+            let manual = h.take_manual_trigger_stashed();
+            if !h.auto_trigger_enabled() && !manual {
+                continue;
+            }
+            let begin = h.begin_trigger(&parser);
+            (begin, h.overlay_write_ticket())
+        };
+        overlay.enqueue(render_ticket, begin.render);
+        let Some(job) = begin.job else {
+            continue;
         };
 
-        if !render_buf.is_empty() {
-            if let Err(e) = write_overlay_if_current(&handler, render_ticket, &render_buf) {
-                tracing::debug!("debounce overlay write/flush failed: {e}");
-                break;
+        // Sync suggestion work (shell queries, filesystem scans, context
+        // assembly) runs on the blocking pool with no locks held.
+        let job_for_apply = job.clone();
+        let computed = match tokio::task::spawn_blocking(move || compute_trigger(&job)).await {
+            Ok(computed) => computed,
+            Err(e) => {
+                tracing::warn!("trigger compute task failed: {e}");
+                continue;
             }
-        }
+        };
+
+        let mut render_buf = Vec::new();
+        let (prepared, render_ticket) = {
+            let mut h = match handler.lock() {
+                Ok(h) => h,
+                Err(e) => {
+                    tracing::warn!("debounce apply skipped (handler lock poisoned): {e}");
+                    continue;
+                }
+            };
+            let prepared =
+                h.finish_trigger(&parser, &job_for_apply, computed, &mut render_buf, true);
+            (prepared, h.overlay_write_ticket())
+        };
+        overlay.enqueue(render_ticket, render_buf);
 
         // Phase 2 (only when blocking): await the generator outside the lock,
         // then re-acquire the lock to merge and repaint.
@@ -2487,12 +2818,7 @@ async fn debounce_loop(
                 );
                 h.overlay_write_ticket()
             };
-            if !render_buf2.is_empty() {
-                if let Err(e) = write_overlay_if_current(&handler, render_ticket2, &render_buf2) {
-                    tracing::debug!("debounce overlay write/flush failed: {e}");
-                    break;
-                }
-            }
+            overlay.enqueue(render_ticket2, render_buf2);
         }
     }
 }
@@ -2504,6 +2830,7 @@ async fn dynamic_merge_loop(
     notify: Arc<Notify>,
     handler: Arc<Mutex<InputHandler>>,
     parser: Arc<Mutex<TerminalParser>>,
+    overlay: OverlaySender,
 ) {
     loop {
         notify.notified().await;
@@ -2519,12 +2846,7 @@ async fn dynamic_merge_loop(
             h.try_merge_dynamic(&parser, &mut render_buf);
             h.overlay_write_ticket()
         };
-        if !render_buf.is_empty() {
-            if let Err(e) = write_overlay_if_current(&handler, render_ticket, &render_buf) {
-                tracing::debug!("dynamic merge overlay write/flush failed: {e}");
-                break;
-            }
-        }
+        overlay.enqueue(render_ticket, render_buf);
     }
 }
 
@@ -2539,26 +2861,17 @@ async fn detail_redraw_loop(
     notify: Arc<Notify>,
     handler: Arc<Mutex<InputHandler>>,
     parser: Arc<Mutex<TerminalParser>>,
+    overlay: OverlaySender,
 ) {
     loop {
         notify.notified().await;
         let handler = Arc::clone(&handler);
         let parser = Arc::clone(&parser);
-        // The stdout lock is taken on the blocking pool so this async worker
-        // is never stalled behind Task B's stdout writes.
-        let res = tokio::task::spawn_blocking(move || {
-            detail_redraw_iteration(&handler, &parser, |buf| {
-                let mut stdout = std::io::stdout().lock();
-                stdout.write_all(buf).and_then(|()| stdout.flush())
-            })
-        })
-        .await;
+        let res =
+            tokio::task::spawn_blocking(move || detail_redraw_render(&handler, &parser)).await;
         match res {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                tracing::debug!("detail redraw overlay write/flush failed: {e}");
-                break;
-            }
+            Ok(Some((ticket, buf))) => overlay.enqueue(ticket, buf),
+            Ok(None) => {}
             Err(e) => {
                 tracing::debug!("detail redraw task failed: {e}");
                 break;
@@ -2573,6 +2886,7 @@ async fn mode_flash_loop(
     notify: Arc<Notify>,
     handler: Arc<Mutex<InputHandler>>,
     parser: Arc<Mutex<TerminalParser>>,
+    overlay: OverlaySender,
 ) {
     loop {
         notify.notified().await;
@@ -2597,16 +2911,12 @@ async fn mode_flash_loop(
             if expired {
                 let handler = Arc::clone(&handler);
                 let parser = Arc::clone(&parser);
-                let res = tokio::task::spawn_blocking(move || {
-                    flash_expiry_iteration(&handler, &parser, |buf| {
-                        let mut stdout = std::io::stdout().lock();
-                        stdout.write_all(buf).and_then(|()| stdout.flush())
-                    })
-                })
-                .await;
+                let res =
+                    tokio::task::spawn_blocking(move || flash_expiry_render(&handler, &parser))
+                        .await;
                 match res {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => tracing::warn!("mode flash overlay write failed: {e}"),
+                    Ok(Some((ticket, buf))) => overlay.enqueue(ticket, buf),
+                    Ok(None) => {}
                     Err(e) => tracing::warn!("mode flash task failed: {e}"),
                 }
             }
@@ -2614,18 +2924,19 @@ async fn mode_flash_loop(
     }
 }
 
-fn detail_redraw_iteration(
+/// Render the detail-box redraw under the handler lock, returning the overlay
+/// ticket and bytes for the writer thread (or `None` when nothing rendered).
+fn detail_redraw_render(
     handler: &Arc<Mutex<InputHandler>>,
     parser: &Arc<Mutex<TerminalParser>>,
-    write_render_buf: impl FnOnce(&[u8]) -> std::io::Result<()>,
-) -> std::io::Result<OverlayWriteOutcome> {
+) -> Option<(OverlayWriteTicket, Vec<u8>)> {
     let mut buf: Vec<u8> = Vec::new();
     let render_ticket = {
         let mut h = match handler.lock() {
             Ok(h) => h,
             Err(e) => {
                 tracing::warn!("detail redraw skipped (handler lock poisoned): {e}");
-                return Ok(OverlayWriteOutcome::Empty);
+                return None;
             }
         };
         h.clear_detail_debounce_pending();
@@ -2635,31 +2946,27 @@ fn detail_redraw_iteration(
         h.render_for_detail_redraw(parser, &mut buf);
         h.overlay_write_ticket()
     };
-    write_overlay_if_current_using(handler, render_ticket, &buf, write_render_buf)
+    (!buf.is_empty()).then_some((render_ticket, buf))
 }
 
-/// Repaint after the match-mode flash expired so the footer reverts from the
-/// mode label to the normal key hint. Unlike [`detail_redraw_iteration`],
-/// this renders unconditionally (no detail-box gates) — the footer change is
-/// the whole point.
-fn flash_expiry_iteration(
+/// Render the flash-expiry repaint (footer revert) under the handler lock.
+fn flash_expiry_render(
     handler: &Arc<Mutex<InputHandler>>,
     parser: &Arc<Mutex<TerminalParser>>,
-    write_render_buf: impl FnOnce(&[u8]) -> std::io::Result<()>,
-) -> std::io::Result<OverlayWriteOutcome> {
+) -> Option<(OverlayWriteTicket, Vec<u8>)> {
     let mut buf: Vec<u8> = Vec::new();
     let render_ticket = {
         let mut h = match handler.lock() {
             Ok(h) => h,
             Err(e) => {
                 tracing::warn!("flash expiry redraw skipped (handler lock poisoned): {e}");
-                return Ok(OverlayWriteOutcome::Empty);
+                return None;
             }
         };
         h.render_for_flash_expiry(parser, &mut buf);
         h.overlay_write_ticket()
     };
-    write_overlay_if_current_using(handler, render_ticket, &buf, write_render_buf)
+    (!buf.is_empty()).then_some((render_ticket, buf))
 }
 
 #[cfg(test)]
@@ -2668,12 +2975,19 @@ fn detail_redraw_iteration_to_writer(
     parser: &Arc<Mutex<TerminalParser>>,
     writer: &mut dyn Write,
 ) -> std::io::Result<OverlayWriteOutcome> {
-    detail_redraw_iteration(handler, parser, |buf| {
-        writer.write_all(buf).and_then(|()| writer.flush())
-    })
+    match detail_redraw_render(handler, parser) {
+        Some((ticket, buf)) => write_overlay_if_current_using(handler, ticket, &buf, |bytes| {
+            writer.write_all(bytes).and_then(|()| writer.flush())
+        }),
+        None => Ok(OverlayWriteOutcome::Empty),
+    }
 }
 
-async fn feedback_tick_loop(notify: Arc<Notify>, handler: Arc<Mutex<InputHandler>>) {
+async fn feedback_tick_loop(
+    notify: Arc<Notify>,
+    handler: Arc<Mutex<InputHandler>>,
+    overlay: OverlaySender,
+) {
     loop {
         notify.notified().await;
         let mut next_ms: u64 = 0;
@@ -2711,16 +3025,7 @@ async fn feedback_tick_loop(notify: Arc<Notify>, handler: Arc<Mutex<InputHandler
                 };
                 (keep_running, h.overlay_write_ticket())
             };
-            if !render_buf.is_empty() {
-                match write_overlay_if_current(&handler, render_ticket, &render_buf) {
-                    Ok(OverlayWriteOutcome::Written | OverlayWriteOutcome::Empty) => {}
-                    Ok(OverlayWriteOutcome::Stale) => break,
-                    Err(e) => {
-                        tracing::debug!("feedback overlay write/flush failed: {e}");
-                        break;
-                    }
-                }
-            }
+            overlay.enqueue(render_ticket, render_buf);
             if !keep_running {
                 break;
             }
@@ -2730,14 +3035,17 @@ async fn feedback_tick_loop(notify: Arc<Notify>, handler: Arc<Mutex<InputHandler
 
 /// Resolve the spawn topology for this session.
 ///
-/// An explicit `agent_tracking` wins on every topology: `true` mirrors, so
-/// multiplexer detectors see the foreground agent; `false` isolates, giving
-/// the inner shell its own session + controlling terminal. The legacy inverted
-/// `session_isolation` alias applies when `agent_tracking` is unset. With both
-/// unset the default is per topology: mirror inside a multiplexer (tmux, herdr,
-/// tuios, rex, workmux) where agent discovery matters, and isolate on a direct terminal so
-/// `/dev/tty` password prompts and job control work there.
-fn effective_isolation(exp: &config::ExperimentalConfig, in_multiplexer: bool) -> bool {
+/// Isolated is the default everywhere: the inner shell gets its own session +
+/// controlling terminal, so `/dev/tty` readers (sudo/ssh/git/pinentry) use the
+/// inner PTY and the proxy stays the only reader of the outer tty.
+///
+/// An explicit `agent_tracking` wins in every terminal: `true` mirrors the
+/// foreground pgrp onto the outer tty (multiplexer agent discovery sees the
+/// foreground agent, at the cost of `/dev/tty` readers contending with the
+/// proxy); `false` isolates. The legacy inverted `session_isolation` alias
+/// applies when `agent_tracking` is unset. With both unset the default is
+/// isolation everywhere, including tmux/herdr/tuios/rex/workmux.
+fn effective_isolation(exp: &config::ExperimentalConfig) -> bool {
     if let (Some(tracking), Some(isolation)) = (exp.agent_tracking, exp.session_isolation) {
         if tracking == isolation {
             tracing::warn!(
@@ -2749,7 +3057,7 @@ fn effective_isolation(exp: &config::ExperimentalConfig, in_multiplexer: bool) -
     let tracking = match (exp.agent_tracking, exp.session_isolation) {
         (Some(tracking), _) => tracking,
         (None, Some(isolation)) => !isolation,
-        (None, None) => in_multiplexer,
+        (None, None) => false,
     };
     !tracking
 }
@@ -2783,40 +3091,35 @@ mod tests {
     use suggest::{Suggestion, SuggestionKind, SuggestionSource};
 
     #[test]
-    fn test_isolation_defaults_per_topology() {
+    fn test_isolation_defaults_to_isolated() {
         let default = ExperimentalConfig::default();
-        // Unset resolves per topology: isolate on a direct terminal, mirror
-        // inside a multiplexer so agent discovery sees the foreground job.
-        assert!(effective_isolation(&default, false));
-        assert!(!effective_isolation(&default, true));
+        // Unset isolates everywhere, multiplexers included: /dev/tty readers
+        // need the inner controlling terminal, and agent tracking is opt-in.
+        assert!(effective_isolation(&default));
 
-        // Explicit agent_tracking wins on both topologies.
+        // Explicit agent_tracking wins over the default.
         let tracking = ExperimentalConfig {
             agent_tracking: Some(true),
             ..Default::default()
         };
-        assert!(!effective_isolation(&tracking, false));
-        assert!(!effective_isolation(&tracking, true));
+        assert!(!effective_isolation(&tracking));
         let isolating = ExperimentalConfig {
             agent_tracking: Some(false),
             ..Default::default()
         };
-        assert!(effective_isolation(&isolating, false));
-        assert!(effective_isolation(&isolating, true));
+        assert!(effective_isolation(&isolating));
 
         // Legacy alias is inverted: false == tracking true, true == isolate.
         let alias_tracking = ExperimentalConfig {
             session_isolation: Some(false),
             ..Default::default()
         };
-        assert!(!effective_isolation(&alias_tracking, false));
-        assert!(!effective_isolation(&alias_tracking, true));
+        assert!(!effective_isolation(&alias_tracking));
         let alias_isolating = ExperimentalConfig {
             session_isolation: Some(true),
             ..Default::default()
         };
-        assert!(effective_isolation(&alias_isolating, false));
-        assert!(effective_isolation(&alias_isolating, true));
+        assert!(effective_isolation(&alias_isolating));
 
         // Conflict: agent_tracking wins (with a logged warning).
         let conflict = ExperimentalConfig {
@@ -2824,8 +3127,71 @@ mod tests {
             session_isolation: Some(true),
             ..Default::default()
         };
-        assert!(!effective_isolation(&conflict, false));
-        assert!(!effective_isolation(&conflict, true));
+        assert!(!effective_isolation(&conflict));
+    }
+
+    #[test]
+    fn shell_owns_foreground_tracks_tty_pgrp() {
+        let (master, slave) = open_pty_pair().expect("open pty");
+        let mut child = spawn_shell_with_pty(OsStr::new("/bin/sh"), &[], slave.as_raw_fd(), true)
+            .expect("spawn shell on pty");
+        drop(slave);
+        let fd = master.as_raw_fd();
+        let pgid = child.id() as libc::pid_t;
+        assert!(
+            shell_owns_foreground(fd, fd, pgid, true),
+            "the shell's own pgrp must count as owning the tty"
+        );
+        assert!(
+            !shell_owns_foreground(fd, fd, pgid + 1, true),
+            "a different foreground pgrp means a job owns the tty"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn raw_transition_clears_shell_cprs_and_keeps_ours() {
+        // The parsed→raw transition retires Shell entries from the previous
+        // foreground app but keeps in-flight Ours requests: their responses
+        // still belong to the proxy and must be consumed, not forwarded.
+        let mut state = parser::TerminalState::new(24, 80);
+        state.enqueue_cpr(CprOwner::Shell);
+        state.enqueue_cpr(CprOwner::Ours);
+        state.clear_shell_cprs();
+        assert_eq!(state.cpr_queue_len(), 1);
+        assert_eq!(state.claim_next_cpr(), Some(CprOwner::Ours));
+    }
+
+    #[test]
+    fn overlay_write_releases_handler_lock_before_io() {
+        let handler = Arc::new(Mutex::new(
+            InputHandler::new(terminal::TerminalProfile::for_ghostty(), ShellKind::Other)
+                .expect("handler"),
+        ));
+        let ticket = handler.lock().expect("handler").overlay_write_ticket();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let handler_for_write = Arc::clone(&handler);
+        let writer = std::thread::spawn(move || {
+            write_overlay_if_current_using(&handler_for_write, ticket, b"overlay", |_| {
+                started_tx.send(()).expect("signal started");
+                release_rx.recv().expect("wait for release");
+                Ok(())
+            })
+        });
+        started_rx.recv().expect("write started");
+        // A blocked stdout write must not hold the handler lock.
+        let guard = handler
+            .lock()
+            .expect("handler lock must be free during the overlay write");
+        drop(guard);
+        release_tx.send(()).expect("release write");
+        let outcome = writer.join().expect("writer thread");
+        assert!(
+            matches!(outcome, Ok(OverlayWriteOutcome::Written)),
+            "expected a committed write, got {outcome:?}"
+        );
     }
 
     #[test]

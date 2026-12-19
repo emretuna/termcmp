@@ -376,6 +376,17 @@ impl TerminalState {
         }
     }
 
+    /// Retain only `Ours` CPR entries.
+    ///
+    /// Called when input switches from the parsed path to raw forwarding: a
+    /// foreground app that left `Shell` requests outstanding will never get
+    /// its responses routed by Task A's parser again, and a stale `Shell`
+    /// entry at the head would make the next `Ours` response look like the
+    /// app's (forwarded into the PTY) instead of ours.
+    pub fn clear_shell_cprs(&mut self) {
+        self.cpr_queue.retain(|e| matches!(e.owner, CprOwner::Ours));
+    }
+
     /// Drop CPR entries whose age exceeds `max_age`. A misbehaving terminal
     /// can fail to respond to a `CSI 6n`, leaving orphans in the queue
     /// forever. This is the leak guard — call once per Task B iteration

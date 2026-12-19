@@ -21,6 +21,14 @@ delay_ms = 150
 auto_trigger = true
 ```
 
+### `[input]`
+
+Controls raw-input parsing.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `escape_timeout_ms` | integer | `25` | How long an incomplete escape sequence (lone `ESC`, partial CSI/SS3, unterminated bracketed paste) may sit in the key parser before it is flushed as a literal key. Keeps a pending `ESC [` from stalling the next Ctrl-C/Enter. Clamped to 5–200 ms. |
+
 ### `[popup]`
 
 Controls the popup appearance.
@@ -384,12 +392,12 @@ Opt-in features that are not yet considered stable.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `multi_terminal` | bool | `false` | Deprecated no-op. Unknown terminals always run with the safe profile (PreRenderBuffer + OSC 7771). Kept so existing configs do not warn. |
-| `agent_tracking` | tri-state bool | `unset` | Foreground-process-group mirroring for multiplexer agent tracking (tmux `pane_current_command`, herdr/tuios `foreground_process_group_id`, workmux). `unset` (default) resolves per topology: mirror inside tmux/herdr/tuios/workmux so agent discovery sees the running agent, isolate on a direct terminal so `/dev/tty` password prompts and job control work. `true` mirrors everywhere; `false` isolates everywhere (the inner shell gets its own session + controlling terminal). While mirroring, `/dev/tty` readers contend with the proxy reader (documented tradeoff). Read once at startup; changing it requires a restart. |
-| `session_isolation` | bool | `unset` | Legacy alias for `agent_tracking` (inverted). `false` ≡ `agent_tracking = true`; `true` ≡ `agent_tracking = false`. When both are set, `agent_tracking` wins and a warning is logged. Unset contributes nothing, leaving the per-topology default (mirror inside multiplexers, isolate on direct terminals). |
+| `agent_tracking` | tri-state bool | `unset` | Foreground-process-group mirroring for multiplexer agent tracking (tmux `pane_current_command`, herdr/tuios `foreground_process_group_id`, workmux). `unset` (default) isolates everywhere, including tmux/herdr/tuios/workmux, so `/dev/tty` password prompts and job control work; the price is that multiplexer observation sees `termcmp`. `true` mirrors the foreground process group everywhere so agent discovery sees the running agent; `false` isolates explicitly. While mirroring, `/dev/tty` readers contend with the proxy reader (documented tradeoff). Read once at startup; changing it requires a restart. |
+| `session_isolation` | bool | `unset` | Legacy alias for `agent_tracking` (inverted). `false` ≡ `agent_tracking = true`; `true` ≡ `agent_tracking = false`. When both are set, `agent_tracking` wins and a warning is logged. Unset contributes nothing, leaving the isolated default. |
 
 ```toml
 [experimental]
-agent_tracking = false  # force isolation everywhere; omit for per-topology resolution
+agent_tracking = true  # opt into foreground mirroring for multiplexer agent tracking; omit for the isolated default
 ```
 
 Termcmp auto-detects the terminal via `TERM_PROGRAM` and terminal-specific env vars (`KITTY_WINDOW_ID`, `WEZTERM_UNIX_SOCKET`, `ALACRITTY_SOCKET`, `ZED_TERM`, `VSCODE_IPC_HOOK_CLI`), then selects the appropriate rendering strategy:
@@ -399,7 +407,7 @@ Termcmp auto-detects the terminal via `TERM_PROGRAM` and terminal-specific env v
 - **Alacritty** — DECSET 2026 synchronized output, OSC 7771 shell integration prompt markers (Alacritty does not support OSC 133).
 - **iTerm2 / Terminal.app** — pre-render buffer (single `write()` atomicity), OSC 7771 shell integration prompt markers.
 
-**tmux support:** Ghostty, Kitty, WezTerm, Alacritty, iTerm2, Zed, and VSCode are detected inside tmux via their respective env vars. Terminal.app inside tmux is not detected (it sets no env var that leaks through tmux). The same leaked-env detection resolves the outer terminal inside herdr (`$HERDR_ENV=1` marks a herdr pane, `$TERM_PROGRAM=herdr`) and inside tuios (`$TUIOS_ENV=1` marks a tuios pane; tuios also exports herdr-compat `$HERDR_ENV=1`, and tuios wins over herdr). Agent tracking inside tmux/herdr/tuios works automatically: the default mirrors the foreground process group there so those tools see the running agent, while direct terminals isolate the inner shell. Set `agent_tracking = false` to opt out of multiplexer mirroring.
+**tmux support:** Ghostty, Kitty, WezTerm, Alacritty, iTerm2, Zed, and VSCode are detected inside tmux via their respective env vars. Terminal.app inside tmux is not detected (it sets no env var that leaks through tmux). The same leaked-env detection resolves the outer terminal inside herdr (`$HERDR_ENV=1` marks a herdr pane, `$TERM_PROGRAM=herdr`) and inside tuios (`$TUIOS_ENV=1` marks a tuios pane; tuios also exports herdr-compat `$HERDR_ENV=1`, and tuios wins over herdr). The inner shell is isolated by default inside multiplexers too; set `agent_tracking = true` when you want the foreground process group mirrored for agent tracking.
 
 ## Frecency Boosting
 

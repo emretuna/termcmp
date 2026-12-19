@@ -3,6 +3,14 @@
 /// Parses known sequences (arrows, PageUp/PageDown, Home/End, Tab, Enter, Escape,
 /// Ctrl+Space, Ctrl+/, Ctrl+A through Ctrl+Z) and passes through everything else
 /// as Raw bytes.
+///
+/// Each event is paired with the exact bytes that produced it ([`KeyInput`]),
+/// so forwarding an unconsumed key never rewrites it: SS3 vs CSI arrows, Kitty
+/// CSI-u modifier/release sequences, and unknown sequences all reach the PTY
+/// byte-for-byte.
+use std::time::{Duration, Instant};
+
+use parser::{CprOwner, TerminalState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyEvent {
@@ -38,6 +46,73 @@ pub enum KeyEvent {
     Raw(Vec<u8>),
 }
 
+/// One parsed key plus the exact input bytes it came from.
+///
+/// `raw` is the forwarding payload for pass-through paths: the handler returns
+/// it verbatim when it does not consume the key. [`KeyInput::from_event`]
+/// synthesizes the canonical legacy encoding for tests and internal callers
+/// that only have an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyInput {
+    pub event: KeyEvent,
+    pub raw: Vec<u8>,
+}
+
+impl KeyInput {
+    /// Build an input whose raw bytes are the canonical encoding of `event`.
+    pub fn from_event(event: KeyEvent) -> Self {
+        let raw = key_event_to_bytes(&event);
+        Self { event, raw }
+    }
+}
+
+/// Canonical legacy byte encoding of a key event.
+///
+/// Only for *synthesized* bytes (accept fill, Enter, provider actions, tests).
+/// Forwarding an unconsumed key must use [`KeyInput::raw`] instead, which
+/// preserves the original sequence exactly.
+pub fn key_event_to_bytes(key: &KeyEvent) -> Vec<u8> {
+    match key {
+        KeyEvent::Tab => vec![0x09],
+        KeyEvent::Enter => vec![0x0D],
+        KeyEvent::Escape => vec![0x1B],
+        KeyEvent::ArrowUp => vec![0x1B, b'[', b'A'],
+        KeyEvent::ArrowDown => vec![0x1B, b'[', b'B'],
+        KeyEvent::ArrowRight => vec![0x1B, b'[', b'C'],
+        KeyEvent::ArrowLeft => vec![0x1B, b'[', b'D'],
+        KeyEvent::ArrowUpSs3 => vec![0x1B, b'O', b'A'],
+        KeyEvent::ArrowDownSs3 => vec![0x1B, b'O', b'B'],
+        KeyEvent::ArrowRightSs3 => vec![0x1B, b'O', b'C'],
+        KeyEvent::ArrowLeftSs3 => vec![0x1B, b'O', b'D'],
+        KeyEvent::PageUp => vec![0x1B, b'[', b'5', b'~'],
+        KeyEvent::PageDown => vec![0x1B, b'[', b'6', b'~'],
+        KeyEvent::Home => vec![0x1B, b'[', b'H'],
+        KeyEvent::HomeCsiTilde => vec![0x1B, b'[', b'1', b'~'],
+        KeyEvent::HomeCsi7Tilde => vec![0x1B, b'[', b'7', b'~'],
+        KeyEvent::HomeSs3 => vec![0x1B, b'O', b'H'],
+        KeyEvent::End => vec![0x1B, b'[', b'F'],
+        KeyEvent::EndCsiTilde => vec![0x1B, b'[', b'4', b'~'],
+        KeyEvent::EndCsi8Tilde => vec![0x1B, b'[', b'8', b'~'],
+        KeyEvent::EndSs3 => vec![0x1B, b'O', b'F'],
+        KeyEvent::CtrlSpace => vec![0x00],
+        KeyEvent::CtrlSlash => vec![0x1F],
+        KeyEvent::Backspace => vec![0x7F],
+        KeyEvent::Ctrl(c) => {
+            if !c.is_ascii_lowercase() {
+                tracing::error!(char = ?c, "Ctrl(char) contains non-lowercase ASCII — skipping");
+                return Vec::new();
+            }
+            vec![*c as u8 - 0x60]
+        }
+        KeyEvent::Printable(c) => {
+            let mut buf = [0u8; 4];
+            c.encode_utf8(&mut buf).as_bytes().to_vec()
+        }
+        KeyEvent::CursorPositionReport(_, _) => Vec::new(), // intercepted in proxy
+        KeyEvent::Raw(bytes) => bytes.clone(),
+    }
+}
+
 /// Parse a kitty keyboard protocol CSI u parameter string.
 ///
 /// Format: `codepoint` or `codepoint;modifiers` where the modifier value
@@ -47,19 +122,40 @@ pub enum KeyEvent {
 fn parse_csi_u(params: &[u8]) -> Option<KeyEvent> {
     let s = std::str::from_utf8(params).ok()?;
     let mut parts = s.splitn(2, ';');
-    let codepoint: u32 = parts.next()?.parse().ok()?;
-    let modifiers: u32 = parts.next().and_then(|m| m.parse().ok()).unwrap_or(1);
-
+    // First field is the codepoint, optionally with alternate codepoints
+    // (`codepoint:shifted:base`) — the unmodified one is what we map.
+    let codepoint: u32 = parts.next()?.split(':').next()?.parse().ok()?;
+    // Second field is `modifiers[:event-type]`. A present-but-unparseable
+    // field must pass through, not silently become "no modifier".
+    let (modifiers, event_type) = match parts.next() {
+        Some(field) => {
+            let mut sub = field.splitn(2, ':');
+            let modifiers: u32 = sub.next()?.parse().ok()?;
+            let event_type: u32 = match sub.next() {
+                Some(t) => t.parse().ok()?,
+                None => 1,
+            };
+            (modifiers, event_type)
+        }
+        None => (1, 1),
+    };
+    // Only press (1) and repeat (2) have legacy encodings; release (3) and
+    // unknown types must reach the application unchanged.
+    if !matches!(event_type, 1 | 2) {
+        return None;
+    }
     // Decode modifier bits (modifier value = 1 + bitfield).
-    let mods = modifiers.saturating_sub(1);
+    let mods = modifiers.checked_sub(1)?;
+    // Super/hyper/meta/caps-lock have no legacy encoding.
+    if mods & !(1 | 2 | 4) != 0 {
+        return None;
+    }
     let ctrl = mods & 4 != 0;
     let alt = mods & 2 != 0;
-
     // Alt combinations have no legacy encoding — forward as Raw.
     if alt {
         return None;
     }
-
     if ctrl {
         return match codepoint {
             32 => Some(KeyEvent::CtrlSpace),
@@ -69,8 +165,12 @@ fn parse_csi_u(params: &[u8]) -> Option<KeyEvent> {
             _ => None,
         };
     }
-
-    // Plain (possibly shifted) keys — codepoint already reflects shift.
+    // Non-Ctrl keys: any modifier (shift included) is either already reflected
+    // in the codepoint for printable keys or has no legacy encoding for
+    // Enter/Tab/Backspace/Escape/arrows. Pass modified forms through unchanged.
+    if modifiers != 1 {
+        return None;
+    }
     match codepoint {
         27 => Some(KeyEvent::Escape),
         9 => Some(KeyEvent::Tab),
@@ -81,190 +181,212 @@ fn parse_csi_u(params: &[u8]) -> Option<KeyEvent> {
             .map(KeyEvent::Printable),
     }
 }
+/// Parse a buffer of raw stdin bytes into key inputs.
+///
+/// One read() call can contain multiple keystrokes (e.g. fast typing or
+/// paste). This returns them all in order, each carrying its exact source
+/// bytes.
+pub fn parse_key_inputs(buf: &[u8]) -> Vec<KeyInput> {
+    let mut inputs = Vec::new();
+    let mut i = 0;
+    while i < buf.len() {
+        let start = i;
+        let event = parse_one(buf, &mut i);
+        inputs.push(KeyInput {
+            event,
+            raw: buf[start..i].to_vec(),
+        });
+    }
+    inputs
+}
 
 /// Parse a buffer of raw stdin bytes into key events.
 ///
-/// One read() call can contain multiple keystrokes (e.g. fast typing or
-/// paste). This returns them all in order.
+/// Convenience wrapper over [`parse_key_inputs`] that drops the raw bytes.
 pub fn parse_keys(buf: &[u8]) -> Vec<KeyEvent> {
-    let mut events = Vec::new();
-    let mut i = 0;
+    parse_key_inputs(buf).into_iter().map(|i| i.event).collect()
+}
 
-    while i < buf.len() {
-        match buf[i] {
-            0x00 => {
-                events.push(KeyEvent::CtrlSpace);
-                i += 1;
-            }
-            0x1F => {
-                events.push(KeyEvent::CtrlSlash);
-                i += 1;
-            }
-            0x09 => {
-                events.push(KeyEvent::Tab);
-                i += 1;
-            }
-            0x0D => {
-                events.push(KeyEvent::Enter);
-                i += 1;
-            }
-            0x7F => {
-                events.push(KeyEvent::Backspace);
-                i += 1;
-            }
-            0x1B => {
-                // Escape or CSI sequence
-                if i + 2 < buf.len() && buf[i + 1] == b'[' {
-                    match buf[i + 2] {
-                        b'A' => {
-                            events.push(KeyEvent::ArrowUp);
-                            i += 3;
-                        }
-                        b'B' => {
-                            events.push(KeyEvent::ArrowDown);
-                            i += 3;
-                        }
-                        b'C' => {
-                            events.push(KeyEvent::ArrowRight);
-                            i += 3;
-                        }
-                        b'D' => {
-                            events.push(KeyEvent::ArrowLeft);
-                            i += 3;
-                        }
-                        b'H' => {
-                            events.push(KeyEvent::Home);
-                            i += 3;
-                        }
-                        b'F' => {
-                            events.push(KeyEvent::End);
-                            i += 3;
-                        }
-                        b'1' if i + 3 < buf.len() && buf[i + 3] == b'~' => {
-                            events.push(KeyEvent::HomeCsiTilde);
-                            i += 4;
-                        }
-                        b'4' if i + 3 < buf.len() && buf[i + 3] == b'~' => {
-                            events.push(KeyEvent::EndCsiTilde);
-                            i += 4;
-                        }
-                        b'5' if i + 3 < buf.len() && buf[i + 3] == b'~' => {
-                            events.push(KeyEvent::PageUp);
-                            i += 4;
-                        }
-                        b'6' if i + 3 < buf.len() && buf[i + 3] == b'~' => {
-                            events.push(KeyEvent::PageDown);
-                            i += 4;
-                        }
-                        b'7' if i + 3 < buf.len() && buf[i + 3] == b'~' => {
-                            events.push(KeyEvent::HomeCsi7Tilde);
-                            i += 4;
-                        }
-                        b'8' if i + 3 < buf.len() && buf[i + 3] == b'~' => {
-                            events.push(KeyEvent::EndCsi8Tilde);
-                            i += 4;
-                        }
-                        _ => {
-                            // Unknown CSI — find end and pass through as Raw
-                            let start = i;
-                            i += 2; // skip ESC [
-                                    // CSI params: bytes in 0x30-0x3F, intermediates: 0x20-0x2F
-                                    // Final byte: 0x40-0x7E
-                            while i < buf.len() && buf[i] < 0x40 {
-                                i += 1;
-                            }
-                            if i < buf.len() {
-                                let final_byte = buf[i];
-                                i += 1; // consume final byte
-                                        // Check for CPR response: CSI {row};{col} R
-                                if final_byte == b'R' {
-                                    if let Some((row, col)) = parse_cpr(&buf[start + 2..i - 1]) {
-                                        events.push(KeyEvent::CursorPositionReport(row, col));
-                                        continue;
-                                    }
-                                }
-                                // Kitty keyboard protocol: CSI {codepoint};{modifiers} u
-                                if final_byte == b'u' {
-                                    if let Some(key) = parse_csi_u(&buf[start + 2..i - 1]) {
-                                        events.push(key);
-                                        continue;
-                                    }
-                                }
-                            }
-                            events.push(KeyEvent::Raw(buf[start..i].to_vec()));
-                        }
-                    }
-                } else if i + 2 < buf.len() && buf[i + 1] == b'O' {
-                    // SS3 sequences (some terminals use ESC O A for arrow keys)
-                    match buf[i + 2] {
-                        b'A' => {
-                            events.push(KeyEvent::ArrowUpSs3);
-                            i += 3;
-                        }
-                        b'B' => {
-                            events.push(KeyEvent::ArrowDownSs3);
-                            i += 3;
-                        }
-                        b'C' => {
-                            events.push(KeyEvent::ArrowRightSs3);
-                            i += 3;
-                        }
-                        b'D' => {
-                            events.push(KeyEvent::ArrowLeftSs3);
-                            i += 3;
-                        }
-                        b'H' => {
-                            events.push(KeyEvent::HomeSs3);
-                            i += 3;
-                        }
-                        b'F' => {
-                            events.push(KeyEvent::EndSs3);
-                            i += 3;
-                        }
-                        _ => {
-                            events.push(KeyEvent::Raw(buf[i..i + 3].to_vec()));
-                            i += 3;
-                        }
-                    }
-                } else if i + 1 == buf.len() {
-                    // Standalone ESC at end of buffer
-                    events.push(KeyEvent::Escape);
-                    i += 1;
-                } else if i + 1 < buf.len() && buf[i + 1] != b'[' && buf[i + 1] != b'O' {
-                    // ESC followed by something that's not [ or O (Alt+key)
-                    events.push(KeyEvent::Raw(buf[i..i + 2].to_vec()));
-                    i += 2;
-                } else {
-                    // ESC [ or ESC O but buffer too short — treat as raw
-                    events.push(KeyEvent::Raw(buf[i..].to_vec()));
-                    i = buf.len();
-                }
-            }
-            b if (0x01..=0x08).contains(&b)
-                || (0x0A..=0x0C).contains(&b)
-                || (0x0E..=0x1A).contains(&b) =>
-            {
-                events.push(KeyEvent::Ctrl((b + 0x60) as char));
-                i += 1;
-            }
-            b if (0x20..=0x7E).contains(&b) => {
-                events.push(KeyEvent::Printable(b as char));
-                i += 1;
-            }
-            _ => {
-                // Control char or high byte — pass through
-                events.push(KeyEvent::Raw(vec![buf[i]]));
-                i += 1;
-            }
+fn parse_one(buf: &[u8], i: &mut usize) -> KeyEvent {
+    match buf[*i] {
+        0x00 => {
+            *i += 1;
+            KeyEvent::CtrlSpace
+        }
+        0x1F => {
+            *i += 1;
+            KeyEvent::CtrlSlash
+        }
+        0x09 => {
+            *i += 1;
+            KeyEvent::Tab
+        }
+        0x0D => {
+            *i += 1;
+            KeyEvent::Enter
+        }
+        0x7F => {
+            *i += 1;
+            KeyEvent::Backspace
+        }
+        0x1B => parse_escape(buf, i),
+        b if (0x01..=0x08).contains(&b)
+            || (0x0A..=0x0C).contains(&b)
+            || (0x0E..=0x1A).contains(&b) =>
+        {
+            *i += 1;
+            KeyEvent::Ctrl((b + 0x60) as char)
+        }
+        b if (0x20..=0x7E).contains(&b) => {
+            *i += 1;
+            KeyEvent::Printable(b as char)
+        }
+        b => {
+            *i += 1;
+            KeyEvent::Raw(vec![b])
         }
     }
-
-    events
 }
+
+/// Parse an escape sequence starting at `*i` (which points at ESC).
+///
+/// Always advances `*i` past exactly the bytes the returned event covers, so
+/// the caller can slice `buf[start..*i]` as the event's raw bytes. A control
+/// byte inside a CSI/SS3 prefix is never absorbed: the prefix is emitted as
+/// `Raw` and the control byte is parsed on the next iteration (so `ESC [` +
+/// Ctrl-C cannot stall Ctrl-C).
+fn parse_escape(buf: &[u8], i: &mut usize) -> KeyEvent {
+    let start = *i;
+    if start + 1 >= buf.len() {
+        // Lone ESC at end of buffer.
+        *i = buf.len();
+        return KeyEvent::Escape;
+    }
+    match buf[start + 1] {
+        b'[' => {
+            // CSI: parameter/intermediate bytes 0x20..=0x3F, then one final
+            // byte 0x40..=0x7E.
+            let mut j = start + 2;
+            while j < buf.len() && (0x20..=0x3F).contains(&buf[j]) {
+                j += 1;
+            }
+            if j >= buf.len() {
+                *i = buf.len();
+                return KeyEvent::Raw(buf[start..].to_vec());
+            }
+            let final_byte = buf[j];
+            if !(0x40..=0x7E).contains(&final_byte) {
+                // Control/invalid byte after the prefix: emit the prefix only.
+                *i = j;
+                return KeyEvent::Raw(buf[start..j].to_vec());
+            }
+            let params = &buf[start + 2..j];
+            j += 1;
+            *i = j;
+            // Bracketed paste: the body is opaque (Tab/Enter/ESC included)
+            // until the end marker, so emit the whole span as one Raw.
+            if final_byte == b'~' && params == b"200" {
+                return match find_subslice(&buf[j..], b"\x1b[201~") {
+                    Some(rel) => {
+                        let end = j + rel + 6;
+                        *i = end;
+                        KeyEvent::Raw(buf[start..end].to_vec())
+                    }
+                    None => {
+                        *i = buf.len();
+                        KeyEvent::Raw(buf[start..].to_vec())
+                    }
+                };
+            }
+            match final_byte {
+                b'A' if params.is_empty() => KeyEvent::ArrowUp,
+                b'B' if params.is_empty() => KeyEvent::ArrowDown,
+                b'C' if params.is_empty() => KeyEvent::ArrowRight,
+                b'D' if params.is_empty() => KeyEvent::ArrowLeft,
+                b'H' if params.is_empty() => KeyEvent::Home,
+                b'F' if params.is_empty() => KeyEvent::End,
+                b'~' => match params {
+                    b"1" => KeyEvent::HomeCsiTilde,
+                    b"4" => KeyEvent::EndCsiTilde,
+                    b"5" => KeyEvent::PageUp,
+                    b"6" => KeyEvent::PageDown,
+                    b"7" => KeyEvent::HomeCsi7Tilde,
+                    b"8" => KeyEvent::EndCsi8Tilde,
+                    _ => KeyEvent::Raw(buf[start..j].to_vec()),
+                },
+                b'R' => match parse_cpr(params) {
+                    Some((row, col)) => KeyEvent::CursorPositionReport(row, col),
+                    None => KeyEvent::Raw(buf[start..j].to_vec()),
+                },
+                b'u' => match parse_csi_u(params) {
+                    Some(key) => key,
+                    None => KeyEvent::Raw(buf[start..j].to_vec()),
+                },
+                _ => KeyEvent::Raw(buf[start..j].to_vec()),
+            }
+        }
+        b'O' => {
+            if start + 2 >= buf.len() {
+                *i = buf.len();
+                return KeyEvent::Raw(buf[start..].to_vec());
+            }
+            let b = buf[start + 2];
+            if !(0x20..=0x7E).contains(&b) {
+                // Control byte after SS3: emit ESC O, leave the byte.
+                *i = start + 2;
+                return KeyEvent::Raw(buf[start..start + 2].to_vec());
+            }
+            *i = start + 3;
+            match b {
+                b'A' => KeyEvent::ArrowUpSs3,
+                b'B' => KeyEvent::ArrowDownSs3,
+                b'C' => KeyEvent::ArrowRightSs3,
+                b'D' => KeyEvent::ArrowLeftSs3,
+                b'H' => KeyEvent::HomeSs3,
+                b'F' => KeyEvent::EndSs3,
+                _ => KeyEvent::Raw(buf[start..start + 3].to_vec()),
+            }
+        }
+        0x1B => {
+            // ESC ESC: emit the first as Escape so the second can start a new
+            // sequence (`ESC ESC [ A` -> Escape, ArrowUp).
+            *i = start + 1;
+            KeyEvent::Escape
+        }
+        _ => {
+            // Alt+key: ESC followed by a normal byte.
+            *i = start + 2;
+            KeyEvent::Raw(buf[start..start + 2].to_vec())
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn find_last_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .rposition(|window| window == needle)
+}
+
+/// Largest unterminated bracketed paste held before it is flushed as Raw.
+const MAX_PENDING_PASTE: usize = 1024 * 1024;
 
 #[derive(Debug, Default)]
 pub struct KeyParser {
     pending: Vec<u8>,
+    /// When `pending` first became non-empty, for [`KeyParser::flush_expired`].
+    pending_since: Option<Instant>,
 }
 
 impl KeyParser {
@@ -272,43 +394,221 @@ impl KeyParser {
         Self::default()
     }
 
-    pub fn parse(&mut self, buf: &[u8]) -> Vec<KeyEvent> {
+    /// Parse a chunk, holding any trailing incomplete escape sequence (or
+    /// unterminated bracketed paste) until the next chunk arrives.
+    pub fn parse_inputs(&mut self, buf: &[u8]) -> Vec<KeyInput> {
         let mut combined = Vec::with_capacity(self.pending.len() + buf.len());
         combined.extend_from_slice(&self.pending);
         combined.extend_from_slice(buf);
         self.pending.clear();
 
-        if let Some(start) = incomplete_escape_suffix_start(&combined) {
-            self.pending.extend_from_slice(&combined[start..]);
-            parse_keys(&combined[..start])
-        } else {
-            parse_keys(&combined)
+        // A paste that never terminates must not buffer forever.
+        if combined.len() > MAX_PENDING_PASTE && paste_start_without_end(&combined) == Some(0) {
+            self.pending_since = None;
+            return vec![KeyInput {
+                event: KeyEvent::Raw(combined.clone()),
+                raw: combined,
+            }];
         }
+
+        let split = incomplete_sequence_start(&combined).unwrap_or(combined.len());
+        let inputs = parse_key_inputs(&combined[..split]);
+        if split < combined.len() {
+            self.pending.extend_from_slice(&combined[split..]);
+            self.pending_since.get_or_insert_with(Instant::now);
+        } else {
+            self.pending_since = None;
+        }
+        inputs
+    }
+
+    /// Parse a chunk into key events, dropping the raw bytes.
+    pub fn parse(&mut self, buf: &[u8]) -> Vec<KeyEvent> {
+        self.parse_inputs(buf)
+            .into_iter()
+            .map(|i| i.event)
+            .collect()
     }
 
     /// Drain any buffered incomplete escape bytes without parsing.
     /// Used when switching to raw forwarding (alt screen) so stale
     /// partial sequences don't prepend the next parsed read.
     pub fn drain_pending(&mut self) -> Vec<u8> {
+        self.pending_since = None;
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Whether an incomplete sequence is currently held.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Flush held bytes once they have waited `timeout`: a lone ESC becomes
+    /// [`KeyEvent::Escape`], anything else becomes `Raw` with the exact bytes.
+    /// Returns empty while the timeout has not elapsed.
+    pub fn flush_expired(&mut self, timeout: Duration) -> Vec<KeyInput> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let Some(since) = self.pending_since else {
+            return Vec::new();
+        };
+        if since.elapsed() < timeout {
+            return Vec::new();
+        }
+        let raw = std::mem::take(&mut self.pending);
+        self.pending_since = None;
+        let event = if raw == [0x1B] {
+            KeyEvent::Escape
+        } else {
+            KeyEvent::Raw(raw.clone())
+        };
+        vec![KeyInput { event, raw }]
+    }
+}
+
+/// Start of a trailing incomplete sequence in `buf`, if any.
+///
+/// Holds a lone `ESC`, `ESC [` followed only by parameter/intermediate bytes,
+/// `ESC O` awaiting its final byte, and an unterminated bracketed paste from
+/// its start marker.
+fn incomplete_sequence_start(buf: &[u8]) -> Option<usize> {
+    if let Some(start) = paste_start_without_end(buf) {
+        return Some(start);
+    }
+    let esc = buf.iter().rposition(|&b| b == 0x1B)?;
+    match &buf[esc..] {
+        [0x1B] => Some(esc),
+        [0x1B, b'[', rest @ ..] if rest.iter().all(|b| (0x20..=0x3F).contains(b)) => Some(esc),
+        [0x1B, b'O'] => Some(esc),
+        _ => None,
+    }
+}
+
+/// Start of the last `ESC[200~` that has no `ESC[201~` after it.
+fn paste_start_without_end(buf: &[u8]) -> Option<usize> {
+    let start = find_last_subslice(buf, b"\x1b[200~")?;
+    find_subslice(&buf[start + 6..], b"\x1b[201~")
+        .is_none()
+        .then_some(start)
+}
+
+/// Streaming filter that keeps CPR (cursor position report) responses aligned
+/// with their owners on the raw-forwarding path.
+///
+/// The parsed path dispatches [`KeyEvent::CursorPositionReport`] to the
+/// proxy's ownership logic; raw forwarding bypasses the key parser entirely,
+/// so this filter recognizes `CSI <row>;<col> R` in the byte stream and
+/// consults the same queue: `Ours` responses are dropped, `Shell` (or an
+/// empty queue) responses are forwarded unchanged.
+///
+/// Only a potential incomplete CPR prefix at a chunk boundary is buffered, and
+/// only while the queue is non-empty — with nothing outstanding no response can
+/// arrive, so ordinary input is never delayed.
+#[derive(Debug, Default)]
+pub struct CprResponseFilter {
+    pending: Vec<u8>,
+}
+
+impl CprResponseFilter {
+    pub fn filter(&mut self, state: &mut TerminalState, buf: &[u8]) -> Vec<u8> {
+        let mut combined = Vec::with_capacity(self.pending.len() + buf.len());
+        combined.extend_from_slice(&self.pending);
+        combined.extend_from_slice(buf);
+        self.pending.clear();
+
+        let mut out = Vec::with_capacity(combined.len());
+        let mut i = 0;
+        while i < combined.len() {
+            if combined[i] == 0x1B {
+                match classify_cpr_prefix(&combined[i..]) {
+                    CprPrefix::Complete(len) => {
+                        match state.claim_next_cpr() {
+                            Some(CprOwner::Ours) => {} // consume our own response
+                            _ => out.extend_from_slice(&combined[i..i + len]),
+                        }
+                        i += len;
+                        continue;
+                    }
+                    CprPrefix::Incomplete if state.cpr_queue_len() > 0 => {
+                        self.pending.extend_from_slice(&combined[i..]);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            out.push(combined[i]);
+            i += 1;
+        }
+        out
+    }
+
+    /// Take any bytes held as a potential incomplete CPR prefix.
+    ///
+    /// Call when leaving the raw-forwarding path: the held bytes belong to
+    /// the user's input stream and must be re-parsed in order, not emitted
+    /// later in front of a future raw chunk.
+    pub fn drain_pending(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.pending)
     }
 }
 
-fn incomplete_escape_suffix_start(buf: &[u8]) -> Option<usize> {
-    let esc = buf.iter().rposition(|&b| b == 0x1B)?;
-    let suffix = &buf[esc..];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CprPrefix {
+    /// `ESC [ digits ; digits R` of this length.
+    Complete(usize),
+    /// The bytes so far could still become a CPR response.
+    Incomplete,
+    NotCpr,
+}
 
-    match suffix {
-        [0x1B, b'['] | [0x1B, b'O'] => Some(esc),
-        [0x1B, b'[', rest @ ..] => {
-            if rest.iter().all(|b| *b < 0x40) {
-                Some(esc)
-            } else {
-                None
-            }
-        }
-        _ => None,
+fn classify_cpr_prefix(bytes: &[u8]) -> CprPrefix {
+    debug_assert_eq!(bytes.first(), Some(&0x1B));
+    if bytes.len() == 1 {
+        return CprPrefix::Incomplete;
     }
+    if bytes[1] != b'[' {
+        return CprPrefix::NotCpr;
+    }
+    let mut j = 2;
+    let mut row_digits = 0;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+        row_digits += 1;
+    }
+    if row_digits == 0 {
+        return if j >= bytes.len() {
+            CprPrefix::Incomplete
+        } else {
+            CprPrefix::NotCpr
+        };
+    }
+    if j >= bytes.len() {
+        return CprPrefix::Incomplete;
+    }
+    if bytes[j] != b';' {
+        return CprPrefix::NotCpr;
+    }
+    j += 1;
+    let mut col_digits = 0;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+        col_digits += 1;
+    }
+    if col_digits == 0 {
+        return if j >= bytes.len() {
+            CprPrefix::Incomplete
+        } else {
+            CprPrefix::NotCpr
+        };
+    }
+    if j >= bytes.len() {
+        return CprPrefix::Incomplete;
+    }
+    if bytes[j] != b'R' {
+        return CprPrefix::NotCpr;
+    }
+    CprPrefix::Complete(j + 1)
 }
 
 /// Parse a CPR parameter slice like b"15;1" into (row, col).
@@ -617,5 +917,143 @@ mod tests {
         // ctrl+/ via Kitty CSI u followed by legacy ctrl+c
         let events = parse_keys(b"\x1b[47;5u\x03");
         assert_eq!(events, vec![KeyEvent::CtrlSlash, KeyEvent::Ctrl('c')]);
+    }
+
+    #[test]
+    fn kitty_csi_u_press_with_event_type_parses() {
+        assert_eq!(parse_keys(b"\x1b[99;5:1u"), vec![KeyEvent::Ctrl('c')]);
+    }
+
+    #[test]
+    fn kitty_csi_u_release_passes_through() {
+        let raw = b"\x1b[99;5:3u";
+        assert_eq!(parse_keys(raw), vec![KeyEvent::Raw(raw.to_vec())]);
+    }
+
+    #[test]
+    fn kitty_csi_u_unsupported_modifier_passes_through() {
+        // Super (bit 8) has no legacy encoding.
+        let raw = b"\x1b[99;9u";
+        assert_eq!(parse_keys(raw), vec![KeyEvent::Raw(raw.to_vec())]);
+        // An unparseable modifier field must not degrade to "no modifier".
+        let raw = b"\x1b[99;:1u";
+        assert_eq!(parse_keys(raw), vec![KeyEvent::Raw(raw.to_vec())]);
+    }
+
+    #[test]
+    fn stateful_parser_joins_split_escape() {
+        let mut parser = KeyParser::new();
+        assert!(parser.parse(b"\x1b").is_empty());
+        assert_eq!(parser.parse(b"[A"), vec![KeyEvent::ArrowUp]);
+    }
+
+    #[test]
+    fn pending_csi_does_not_swallow_ctrl_c() {
+        let mut parser = KeyParser::new();
+        assert!(parser.parse(b"\x1b[").is_empty());
+        let inputs = parser.parse_inputs(b"\x03");
+        assert_eq!(
+            inputs,
+            vec![
+                KeyInput {
+                    event: KeyEvent::Raw(b"\x1b[".to_vec()),
+                    raw: b"\x1b[".to_vec(),
+                },
+                KeyInput {
+                    event: KeyEvent::Ctrl('c'),
+                    raw: b"\x03".to_vec(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn double_escape_then_arrow() {
+        assert_eq!(
+            parse_keys(b"\x1b\x1b[A"),
+            vec![KeyEvent::Escape, KeyEvent::ArrowUp]
+        );
+    }
+
+    #[test]
+    fn bracketed_paste_is_one_raw_input() {
+        let raw = b"\x1b[200~a\tb\nc\x1b[201~";
+        let inputs = parse_key_inputs(raw);
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].event, KeyEvent::Raw(raw.to_vec()));
+        assert_eq!(inputs[0].raw, raw.to_vec());
+    }
+
+    #[test]
+    fn split_bracketed_paste_is_held_until_end() {
+        let mut parser = KeyParser::new();
+        assert!(parser.parse_inputs(b"\x1b[200~a\tb").is_empty());
+        let inputs = parser.parse_inputs(b"\x1b[201~");
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].raw, b"\x1b[200~a\tb\x1b[201~".to_vec());
+        assert_eq!(inputs[0].event, KeyEvent::Raw(inputs[0].raw.clone()));
+    }
+
+    #[test]
+    fn escape_timeout_flushes_pending() {
+        let mut parser = KeyParser::new();
+        assert!(parser.parse(b"\x1b").is_empty());
+        assert!(parser.has_pending());
+        assert!(parser.flush_expired(Duration::from_secs(60)).is_empty());
+        std::thread::sleep(Duration::from_millis(30));
+        let flushed = parser.flush_expired(Duration::from_millis(25));
+        assert_eq!(
+            flushed,
+            vec![KeyInput {
+                event: KeyEvent::Escape,
+                raw: vec![0x1B],
+            }]
+        );
+        assert!(!parser.has_pending());
+    }
+
+    #[test]
+    fn escape_timeout_flushes_partial_csi_as_raw() {
+        let mut parser = KeyParser::new();
+        assert!(parser.parse(b"\x1b[").is_empty());
+        std::thread::sleep(Duration::from_millis(30));
+        let flushed = parser.flush_expired(Duration::from_millis(25));
+        assert_eq!(
+            flushed,
+            vec![KeyInput {
+                event: KeyEvent::Raw(b"\x1b[".to_vec()),
+                raw: b"\x1b[".to_vec(),
+            }]
+        );
+    }
+
+    #[test]
+    fn cpr_filter_strips_ours_and_keeps_shell() {
+        let mut state = TerminalState::new(24, 80);
+        let mut filter = CprResponseFilter::default();
+        state.enqueue_cpr(CprOwner::Ours);
+        assert_eq!(filter.filter(&mut state, b"a\x1b[5;10Rb"), b"ab");
+        state.enqueue_cpr(CprOwner::Shell);
+        assert_eq!(filter.filter(&mut state, b"\x1b[7;8R"), b"\x1b[7;8R");
+        // Empty queue: forwarded defensively.
+        assert_eq!(filter.filter(&mut state, b"\x1b[9;1R"), b"\x1b[9;1R");
+    }
+
+    #[test]
+    fn cpr_filter_buffers_split_prefix() {
+        let mut state = TerminalState::new(24, 80);
+        let mut filter = CprResponseFilter::default();
+        state.enqueue_cpr(CprOwner::Ours);
+        assert_eq!(filter.filter(&mut state, b"\x1b[5;"), b"");
+        assert_eq!(filter.filter(&mut state, b"10R"), b"");
+        assert_eq!(state.cpr_queue_len(), 0);
+    }
+
+    #[test]
+    fn cpr_filter_never_buffers_without_outstanding_request() {
+        let mut state = TerminalState::new(24, 80);
+        let mut filter = CprResponseFilter::default();
+        // A lone ESC with nothing outstanding must pass through immediately.
+        assert_eq!(filter.filter(&mut state, b"\x1b"), b"\x1b");
     }
 }

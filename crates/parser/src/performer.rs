@@ -60,9 +60,10 @@ impl Perform for TerminalState {
                             Some(7) => self.set_autowrap(enabled),
                             // Alternate-screen entry/exit (nvim, less, tmux,
                             // htop). 1049 is the modern xterm sequence; 47/1047
-                            // are legacy screen-switch, 1048 is save/restore
-                            // cursor — TUIs frequently emit these alongside.
-                            Some(1049) | Some(47) | Some(1047) | Some(1048) => {
+                            // are legacy screen-switch. 1048 is cursor
+                            // save/restore, NOT an alt-screen switch, so it must
+                            // never toggle this state.
+                            Some(1049) | Some(47) | Some(1047) => {
                                 self.set_alt_screen(enabled);
                             }
                             _ => {}
@@ -154,7 +155,16 @@ impl Perform for TerminalState {
             // return through the private-mode guard above before ordinary
             // DSR handling, and this arm should remain scoped to plain DSR
             // even if surrounding filters move later.
-            'n' if intermediates.is_empty() && csi_param(params, 0, 0) == 6 => {
+            'n' if intermediates.is_empty()
+                && csi_param(params, 0, 0) == 6
+                && self.in_prompt()
+                && !self.in_alt_screen()
+                && !self.in_secure_input() =>
+            {
+                // Only a prompt-side DSR belongs to the shell. A foreground
+                // app or password reader owns the tty otherwise, and its
+                // response must not be claimed as Shell (raw forwarding
+                // bypasses this queue).
                 self.enqueue_cpr(CprOwner::Shell);
             }
             _ => {}
@@ -839,8 +849,8 @@ mod tests {
     }
 
     #[test]
-    fn test_alt_screen_legacy_modes_47_1047_1048() {
-        for seq in [b"\x1b[?47h".as_slice(), b"\x1b[?1047h", b"\x1b[?1048h"] {
+    fn test_alt_screen_legacy_modes_47_1047() {
+        for seq in [b"\x1b[?47h".as_slice(), b"\x1b[?1047h"] {
             let mut p = make_parser();
             p.process_bytes(seq);
             assert!(
@@ -848,6 +858,48 @@ mod tests {
                 "{seq:?} should enter the alt screen"
             );
         }
+    }
+
+    #[test]
+    fn test_1048_save_restore_does_not_toggle_alt_screen() {
+        let mut p = make_parser();
+        // 1048 is cursor save/restore, not an alt-screen switch.
+        p.process_bytes(b"\x1b[?1048h");
+        assert!(!p.state().in_alt_screen());
+        p.process_bytes(b"\x1b[?1049h");
+        assert!(p.state().in_alt_screen());
+        p.process_bytes(b"\x1b[?1048l");
+        assert!(
+            p.state().in_alt_screen(),
+            "1048 restore must not exit the alt screen"
+        );
+        p.process_bytes(b"\x1b[?1049l");
+        assert!(!p.state().in_alt_screen());
+    }
+
+    #[test]
+    fn test_csi_6n_enqueues_shell_cpr_only_at_prompt() {
+        let mut p = make_parser();
+        // Not at a prompt: nothing enqueued.
+        p.process_bytes(b"\x1b[6n");
+        assert_eq!(p.state().cpr_queue_len(), 0);
+
+        // At the prompt: one Shell entry.
+        p.process_bytes(b"\x1b]133;A\x07");
+        p.process_bytes(b"\x1b[6n");
+        assert_eq!(p.state().cpr_queue_len(), 1);
+        assert_eq!(p.state_mut().claim_next_cpr(), Some(CprOwner::Shell));
+
+        // Alt screen: nothing enqueued.
+        p.process_bytes(b"\x1b[?1049h");
+        p.process_bytes(b"\x1b[6n");
+        assert_eq!(p.state().cpr_queue_len(), 0);
+
+        // Secure input: nothing enqueued.
+        p.process_bytes(b"\x1b[?1049l");
+        p.state_mut().set_secure_input(true);
+        p.process_bytes(b"\x1b[6n");
+        assert_eq!(p.state().cpr_queue_len(), 0);
     }
 
     #[test]
@@ -1414,6 +1466,7 @@ mod tests {
     #[test]
     fn csi_6n_enqueues_shell() {
         let mut p = make_parser();
+        p.process_bytes(b"\x1b]133;A\x07"); // at the prompt
         assert_eq!(p.state().cpr_queue_len(), 0);
         p.process_bytes(b"\x1b[6n");
         assert_eq!(p.state().cpr_queue_len(), 1);
@@ -1423,6 +1476,7 @@ mod tests {
     #[test]
     fn csi_5n_does_not_enqueue() {
         let mut p = make_parser();
+        p.process_bytes(b"\x1b]133;A\x07");
         p.process_bytes(b"\x1b[5n");
         assert_eq!(p.state().cpr_queue_len(), 0);
     }
@@ -1430,6 +1484,7 @@ mod tests {
     #[test]
     fn multiple_csi_6n_each_enqueue() {
         let mut p = make_parser();
+        p.process_bytes(b"\x1b]133;A\x07");
         p.process_bytes(b"\x1b[6n\x1b[6n");
         assert_eq!(p.state().cpr_queue_len(), 2);
         assert_eq!(p.state_mut().claim_next_cpr(), Some(crate::CprOwner::Shell));

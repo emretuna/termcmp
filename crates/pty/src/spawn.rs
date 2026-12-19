@@ -140,6 +140,17 @@ pub fn open_pty_pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
         return Err(std::io::Error::last_os_error());
     }
 
+    // Neither fd may leak into an exec'd child. The slave is explicitly dup2'd
+    // onto 0/1/2 by `spawn_shell_with_pty` (dup2 clears CLOEXEC), and the proxy
+    // and tests keep the master in-process. Without this the inner shell
+    // inherits the master, so it can hold its own PTY open and its slave reads
+    // never see EOF after the proxy closes it.
+    for fd in [master, slave] {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
     Ok(unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) })
 }
 
@@ -241,9 +252,9 @@ const MAX_CONSECUTIVE_EIO: u32 = 600;
 /// The child writes bytes to the UnixStream connected to `stream_fd`.
 ///
 /// The child exits on tty EOF/EBADF, when reparented (its proxy died), or
-/// after [`MAX_CONSECUTIVE_EIO`] straight `EIO`s — but NOT on its own when
-/// the proxy shuts down cleanly, so the proxy must `SIGTERM` the returned
-/// pid in teardown (see `run_proxy`).
+/// after [`MAX_CONSECUTIVE_EIO`] straight `EIO`s. It ignores the signals a
+/// mirrored foreground group can receive, so the proxy terminates it with
+/// `SIGKILL` in teardown (see `run_proxy`).
 pub fn fork_reader(outer_fd: RawFd, stream_fd: RawFd) -> std::io::Result<Option<u32>> {
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -254,16 +265,25 @@ pub fn fork_reader(outer_fd: RawFd, stream_fd: RawFd) -> std::io::Result<Option<
         return Ok(Some(pid as u32));
     }
 
-    // Child: install SIGTTIN handler (empty), ignore SIGINT/SIGQUIT/SIGTSTP.
-    // SIGTERM/SIGHUP keep default disposition so the proxy can terminate us
-    // in teardown (see `run_proxy`).
+    // Child: install SIGTTIN handler (empty), ignore the signals that a
+    // mirrored foreground pgrp can receive (under mirror we join the inner
+    // app's group, so group-directed INT/QUIT/TSTP/HUP/TERM/USR1/USR2 would
+    // otherwise kill this reader mid-session). SIGKILL is the teardown path.
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = libc::SIG_IGN;
         libc::sigaction(libc::SIGTTIN, &sa, std::ptr::null_mut());
-        libc::signal(libc::SIGINT, libc::SIG_IGN);
-        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
-        libc::signal(libc::SIGTSTP, libc::SIG_IGN);
+        for signal in [
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGTSTP,
+            libc::SIGHUP,
+            libc::SIGTERM,
+            libc::SIGUSR1,
+            libc::SIGUSR2,
+        ] {
+            libc::signal(signal, libc::SIG_IGN);
+        }
     }
 
     // Parent pid at fork: if it ever differs we were reparented (proxy died

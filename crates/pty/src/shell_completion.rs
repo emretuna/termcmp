@@ -22,6 +22,7 @@
 use std::future::Future;
 use std::io::Read;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -142,33 +143,56 @@ fn run_in_pty(cmd: &str, args: &[&str], timeout: Duration) -> Option<String> {
     drop(pair.slave);
 
     let mut reader = pair.master.try_clone_reader().ok()?;
-    let start = Instant::now();
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 8192];
+    // Captured before the child moves into the helper thread so the caller can
+    // enforce its deadline even if the reader stalls.
+    let child_pid = child.process_id().map(|pid| pid as libc::pid_t);
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
 
-    loop {
-        if start.elapsed() > timeout {
-            break;
-        }
-        match reader.read(&mut tmp) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            Err(_) => break,
-        }
-        if let Ok(Some(_)) = child.try_wait() {
-            // Drain any remaining output after exit.
-            loop {
-                match reader.read(&mut tmp) {
-                    Ok(0) => break,
-                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                    Err(_) => break,
-                }
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 8192];
+        loop {
+            if start.elapsed() > timeout {
+                break;
             }
-            break;
+            match reader.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(_) => break,
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                // Drain any remaining output after exit.
+                loop {
+                    match reader.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        Err(_) => break,
+                    }
+                }
+                break;
+            }
+        }
+        // The caller may have given up already; make sure the child is gone
+        // and reaped either way.
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = tx.send(String::from_utf8_lossy(&buf).to_string());
+    });
+
+    // Hard bound for the caller: a helper stuck on a wedged reader cannot
+    // hold this past the timeout.
+    match rx.recv_timeout(timeout + Duration::from_millis(100)) {
+        Ok(output) => Some(output),
+        Err(_) => {
+            tracing::debug!("{cmd} PTY probe timed out, killing");
+            // Never kill(0): that would signal our own process group.
+            if let Some(pid) = child_pid.filter(|pid| *pid > 0) {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            None
         }
     }
-
-    Some(String::from_utf8_lossy(&buf).to_string())
 }
 
 /// Env vars that trigger terminal-emulator detection in shell init scripts.
@@ -207,39 +231,85 @@ fn run_piped_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Option
             return None;
         }
     };
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    tracing::debug!("{cmd} timed out, killing");
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                tracing::debug!("{cmd} wait error: {e}");
-                break None;
-            }
+    let child_pid = child.id() as libc::pid_t;
+    // Drain stdout on the helper thread while waiting: a child that fills the
+    // pipe would otherwise deadlock against our own wait.
+    let stdout = child.stdout.take();
+    let (tx, rx) =
+        std::sync::mpsc::channel::<(std::io::Result<std::process::ExitStatus>, Vec<u8>)>();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(mut stdout) = stdout {
+            let _ = stdout.read_to_end(&mut out);
         }
-    };
+        let status = child.wait();
+        let _ = tx.send((status, out));
+    });
 
-    match status {
-        Some(s) if s.success() => {
-            let mut stdout = child.stdout.take()?;
-            let mut text = String::new();
-            stdout.read_to_string(&mut text).ok()?;
-            Some(text)
+    match rx.recv_timeout(timeout) {
+        Ok((Ok(status), out)) if status.success() => {
+            Some(String::from_utf8_lossy(&out).to_string())
         }
-        Some(s) => {
-            tracing::debug!("{cmd} exited with {s}");
+        Ok((Ok(status), _)) => {
+            tracing::debug!("{cmd} exited with {status}");
             None
         }
-        None => None,
+        Ok((Err(e), _)) => {
+            tracing::debug!("{cmd} wait error: {e}");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("{cmd} timed out, killing");
+            unsafe { libc::kill(child_pid, libc::SIGKILL) };
+            None
+        }
+    }
+}
+
+/// In-flight flags: one per shell provider, process-wide so a config reload
+/// that rebuilds provider instances still coalesces.
+static FISH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static BASH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static ZSH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// RAII reset for an in-flight flag: clears it even if the probe panics.
+struct InFlightGuard(&'static AtomicBool);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Claim `flag`, or `None` when a probe is already running.
+fn claim_in_flight(flag: &'static AtomicBool) -> Option<InFlightGuard> {
+    if flag.swap(true, Ordering::AcqRel) {
+        None
+    } else {
+        Some(InFlightGuard(flag))
+    }
+}
+
+/// Run a blocking shell probe on the blocking pool, coalescing concurrent
+/// calls for the same provider: if one is already in flight this returns the
+/// default value immediately instead of queueing another subprocess.
+async fn run_probe<T, F>(flag: &'static AtomicBool, probe: F) -> anyhow::Result<T>
+where
+    T: Default + Send + 'static,
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+{
+    let Some(guard) = claim_in_flight(flag) else {
+        tracing::debug!("shell completion probe already in flight, coalescing");
+        return Ok(T::default());
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        probe()
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => Err(anyhow::anyhow!("shell completion probe task failed: {e}")),
     }
 }
 
@@ -288,45 +358,48 @@ impl AsyncProvider for FishCompletionProvider {
             }
         }
         Box::pin(async move {
-            let base_stdout = fish_query(&buffer);
-            let base = parse_fish_stdout(base_stdout.as_deref());
+            run_probe(&FISH_IN_FLIGHT, move || {
+                let base_stdout = fish_query(&buffer);
+                let base = parse_fish_stdout(base_stdout.as_deref());
 
-            // Eager expansion: re-query with a trailing space to surface the
-            // next level of completions (subcommands, arguments).
-            // At command position (word_index 0), only expand when the base
-            // query found exactly one exact match — the command exists and is
-            // complete. An empty base means the command is unknown; expanding
-            // would trigger the shell's _files fallback and dump home-dir
-            // listings as noise.
-            let expanded_stdout = if ctx.word_index == 0 {
-                if base.len() == 1 && base[0].completion == word {
+                // Eager expansion: re-query with a trailing space to surface the
+                // next level of completions (subcommands, arguments).
+                // At command position (word_index 0), only expand when the base
+                // query found exactly one exact match — the command exists and is
+                // complete. An empty base means the command is unknown; expanding
+                // would trigger the shell's _files fallback and dump home-dir
+                // listings as noise.
+                let expanded_stdout = if ctx.word_index == 0 {
+                    if base.len() == 1 && base[0].completion == word {
+                        let expanded = format!("{} ", buffer);
+                        fish_query(&expanded)
+                    } else {
+                        None
+                    }
+                } else if word_is_complete(&base, &word) {
                     let expanded = format!("{} ", buffer);
                     fish_query(&expanded)
                 } else {
                     None
-                }
-            } else if word_is_complete(&base, &word) {
-                let expanded = format!("{} ", buffer);
-                fish_query(&expanded)
-            } else {
-                None
-            };
+                };
 
-            let expanded = parse_fish_stdout(expanded_stdout.as_deref());
-            // Filter filesystem entries — the built-in FilesystemProvider owns these.
-            let base: Vec<_> = base
-                .into_iter()
-                .filter(|l| !is_filesystem_entry(&l.completion))
-                .collect();
-            let expanded: Vec<_> = expanded
-                .into_iter()
-                .filter(|l| !is_filesystem_entry(&l.completion))
-                .collect();
-            let expanded_buffer = format!("{} ", buffer);
-            let suggestions =
-                merge_completions(&buffer, &expanded_buffer, &base, &expanded, max_results);
+                let expanded = parse_fish_stdout(expanded_stdout.as_deref());
+                // Filter filesystem entries — the built-in FilesystemProvider owns these.
+                let base: Vec<_> = base
+                    .into_iter()
+                    .filter(|l| !is_filesystem_entry(&l.completion))
+                    .collect();
+                let expanded: Vec<_> = expanded
+                    .into_iter()
+                    .filter(|l| !is_filesystem_entry(&l.completion))
+                    .collect();
+                let expanded_buffer = format!("{} ", buffer);
+                let suggestions =
+                    merge_completions(&buffer, &expanded_buffer, &base, &expanded, max_results);
 
-            Ok(suggestions)
+                Ok(suggestions)
+            })
+            .await
         })
     }
 }
@@ -452,45 +525,48 @@ impl AsyncProvider for BashCompletionProvider {
         }
 
         Box::pin(async move {
-            let point = buffer::char_to_byte_offset(&buffer, cursor);
-            let base_stdout = bash_query(&buffer, point);
-            let base = parse_bash_stdout(base_stdout.as_deref());
+            run_probe(&BASH_IN_FLIGHT, move || {
+                let point = buffer::char_to_byte_offset(&buffer, cursor);
+                let base_stdout = bash_query(&buffer, point);
+                let base = parse_bash_stdout(base_stdout.as_deref());
 
-            // Eager expansion: re-query with a trailing space to surface the
-            // next level of completions (subcommands, arguments). At command
-            // position (word_index 0), only expand when the base query found
-            // exactly one exact match — the command exists and is complete.
-            // An empty base means the command is unknown; expanding would
-            // trigger the shell's _files fallback and dump home-dir listings.
-            let expanded_stdout = if ctx.word_index == 0 {
-                if base.len() == 1 && base[0].completion == word {
+                // Eager expansion: re-query with a trailing space to surface the
+                // next level of completions (subcommands, arguments). At command
+                // position (word_index 0), only expand when the base query found
+                // exactly one exact match — the command exists and is complete.
+                // An empty base means the command is unknown; expanding would
+                // trigger the shell's _files fallback and dump home-dir listings.
+                let expanded_stdout = if ctx.word_index == 0 {
+                    if base.len() == 1 && base[0].completion == word {
+                        let expanded = format!("{} ", buffer);
+                        bash_query(&expanded, expanded.len())
+                    } else {
+                        None
+                    }
+                } else if word_is_complete(&base, &word) {
                     let expanded = format!("{} ", buffer);
                     bash_query(&expanded, expanded.len())
                 } else {
                     None
-                }
-            } else if word_is_complete(&base, &word) {
-                let expanded = format!("{} ", buffer);
-                bash_query(&expanded, expanded.len())
-            } else {
-                None
-            };
+                };
 
-            let expanded = parse_bash_stdout(expanded_stdout.as_deref());
-            // Filter filesystem entries — the built-in FilesystemProvider owns these.
-            let base: Vec<_> = base
-                .into_iter()
-                .filter(|l| !is_filesystem_entry(&l.completion))
-                .collect();
-            let expanded: Vec<_> = expanded
-                .into_iter()
-                .filter(|l| !is_filesystem_entry(&l.completion))
-                .collect();
-            let expanded_buffer = format!("{} ", buffer);
-            let suggestions =
-                merge_completions(&buffer, &expanded_buffer, &base, &expanded, max_results);
+                let expanded = parse_bash_stdout(expanded_stdout.as_deref());
+                // Filter filesystem entries — the built-in FilesystemProvider owns these.
+                let base: Vec<_> = base
+                    .into_iter()
+                    .filter(|l| !is_filesystem_entry(&l.completion))
+                    .collect();
+                let expanded: Vec<_> = expanded
+                    .into_iter()
+                    .filter(|l| !is_filesystem_entry(&l.completion))
+                    .collect();
+                let expanded_buffer = format!("{} ", buffer);
+                let suggestions =
+                    merge_completions(&buffer, &expanded_buffer, &base, &expanded, max_results);
 
-            Ok(suggestions)
+                Ok(suggestions)
+            })
+            .await
         })
     }
 }
@@ -655,42 +731,45 @@ impl AsyncProvider for ZshCompletionProvider {
         }
 
         Box::pin(async move {
-            let base_stdout = zsh_query(&buffer, cursor);
-            let base = parse_zsh_stdout(base_stdout.as_deref());
+            run_probe(&ZSH_IN_FLIGHT, move || {
+                let base_stdout = zsh_query(&buffer, cursor);
+                let base = parse_zsh_stdout(base_stdout.as_deref());
 
-            // Eager expansion: same logic as fish — at command position only
-            // expand when the base query found exactly one exact match (the
-            // command exists). An empty base means the command is unknown;
-            // expanding would trigger _files and dump home-dir listings.
-            let expanded_stdout = if ctx.word_index == 0 {
-                if base.len() == 1 && base[0].completion == word {
+                // Eager expansion: same logic as fish — at command position only
+                // expand when the base query found exactly one exact match (the
+                // command exists). An empty base means the command is unknown;
+                // expanding would trigger _files and dump home-dir listings.
+                let expanded_stdout = if ctx.word_index == 0 {
+                    if base.len() == 1 && base[0].completion == word {
+                        let expanded = format!("{} ", buffer);
+                        zsh_query(&expanded, expanded.len())
+                    } else {
+                        None
+                    }
+                } else if word_is_complete(&base, &word) {
                     let expanded = format!("{} ", buffer);
                     zsh_query(&expanded, expanded.len())
                 } else {
                     None
-                }
-            } else if word_is_complete(&base, &word) {
-                let expanded = format!("{} ", buffer);
-                zsh_query(&expanded, expanded.len())
-            } else {
-                None
-            };
+                };
 
-            let expanded = parse_zsh_stdout(expanded_stdout.as_deref());
-            // Filter filesystem entries — the built-in FilesystemProvider owns these.
-            let base: Vec<_> = base
-                .into_iter()
-                .filter(|l| !is_filesystem_entry(&l.completion))
-                .collect();
-            let expanded: Vec<_> = expanded
-                .into_iter()
-                .filter(|l| !is_filesystem_entry(&l.completion))
-                .collect();
-            let expanded_buffer = format!("{} ", buffer);
-            let suggestions =
-                merge_completions(&buffer, &expanded_buffer, &base, &expanded, max_results);
+                let expanded = parse_zsh_stdout(expanded_stdout.as_deref());
+                // Filter filesystem entries — the built-in FilesystemProvider owns these.
+                let base: Vec<_> = base
+                    .into_iter()
+                    .filter(|l| !is_filesystem_entry(&l.completion))
+                    .collect();
+                let expanded: Vec<_> = expanded
+                    .into_iter()
+                    .filter(|l| !is_filesystem_entry(&l.completion))
+                    .collect();
+                let expanded_buffer = format!("{} ", buffer);
+                let suggestions =
+                    merge_completions(&buffer, &expanded_buffer, &base, &expanded, max_results);
 
-            Ok(suggestions)
+                Ok(suggestions)
+            })
+            .await
         })
     }
 }
@@ -943,5 +1022,48 @@ mod tests {
         let out = merge_completions("supabase", "supabase ", &base, &expanded, 10);
         let texts: Vec<&str> = out.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(texts, vec!["supabase", "supabase backups", "supabase db"]);
+    }
+
+    #[test]
+    fn piped_probe_times_out_quickly() {
+        let start = Instant::now();
+        assert_eq!(
+            run_piped_with_timeout("/bin/sh", &["-c", "sleep 5"], Duration::from_millis(50)),
+            None
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "piped probe must honor its deadline, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn pty_probe_times_out_quickly() {
+        let start = Instant::now();
+        assert_eq!(
+            run_in_pty("/bin/sh", &["-c", "sleep 5"], Duration::from_millis(50)),
+            None
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "PTY probe must honor its deadline, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn inflight_guard_coalesces_and_resets() {
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let guard = claim_in_flight(&FLAG).expect("first claim wins");
+        assert!(
+            claim_in_flight(&FLAG).is_none(),
+            "second claim while in flight must coalesce"
+        );
+        drop(guard);
+        assert!(
+            claim_in_flight(&FLAG).is_some(),
+            "flag must reset when the guard drops"
+        );
     }
 }
