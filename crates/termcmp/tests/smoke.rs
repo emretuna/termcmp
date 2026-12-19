@@ -51,20 +51,6 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// Drives a printable byte through the shell's pending read so the parser sees
-/// a display update without leaking into the next command.
-///
-/// Depends on the inner shell's TTY layer being in cooked mode with ECHO on:
-/// the byte we write to the master is consumed by `read` and only reaches the
-/// parser via the kernel echo. Do not call this against a shell that disables
-/// echo (e.g. `read -s`, `stty -echo`, or an init script that flips raw mode);
-/// the deferred trigger will never resolve and the test will time out.
-fn advance_display(proc: &mut TermcmpProcess) -> usize {
-    let mark = proc.output_len();
-    proc.write_raw(b"x");
-    mark
-}
-
 #[test]
 fn test_harness_pty_process_lock_is_exclusive() {
     let _first_guard = harness::acquire_pty_process_lock_for_test();
@@ -350,7 +336,7 @@ fn test_popup_is_cleared_before_later_shell_output() {
     proc.expect_output("smoke_prompt_repaint_marker");
 
     // Inline display byte triggers the popup without unblocking the shell's
-    // `read`. This avoids the advance_display "x" race where the keystroke
+    // `read`. This avoids the keystroke-echo race where the probe byte
     // unblocks `read`, the shell prints its prompt (with the marker), and
     // the popup renders AFTER the marker — making the search window miss it.
     let mut envelope = build_osc7772_envelope("git ", 4);
@@ -428,14 +414,18 @@ fn test_popup_defers_until_display_after_osc_only_pty_read() {
     proc.send_line("printf '\\033]133;A\\007'");
 
     // `printf` interprets the octal escapes into ESC/BEL, which is what
-    // frames the OSC 7772 sequence; `read` then parks the shell so it cannot
-    // emit follow-up display bytes that would resolve the defer on their own.
+    // frames the OSC 7772 sequence. The shell then times out of a short
+    // `read`, prints a single `x` (a guaranteed display update), and parks
+    // in a second `read`. A keystroke echo cannot be used to advance the
+    // display here: while `read` runs, the inner tty's ECHO state differs
+    // across platforms (off under Linux bash), so the probe byte would be
+    // consumed without ever reaching the parser.
+    let gate = "-t 1 _tc_defer_gate; printf x; read _tc_defer_gate";
+    let mark_before_redraw = proc.output_len();
     proc.send_line(&harness::osc_printf_cmd(
         &build_osc7772_envelope("git ", 4),
         "_tc_defer_gate",
     ));
-
-    let mark_before_redraw = advance_display(&mut proc);
 
     let popup_rendered = proc.wait_for_bytes_after(
         POPUP_RENDER_MARKER,
@@ -508,9 +498,9 @@ fn test_popup_renders_for_osc_with_inline_display_byte() {
 
 /// While the inner PTY has echo disabled (`stty -echo`), termcmp must never
 /// render a popup and must forward keystrokes verbatim — Tab/Esc/manual
-/// trigger included. Never calls `advance_display` while echo is off (it
-/// assumes kernel ECHO). Each phase parks the shell in `read` behind
-/// `stty -echo` so probe bytes land in the reader, not the command line.
+/// trigger included. No phase depends on kernel ECHO. Each phase parks the
+/// shell in `read` behind `stty -echo` so probe bytes land in the reader,
+/// not the command line.
 #[test]
 fn test_secure_input_suppresses_popup_and_forwards_verbatim() {
     let mut proc = TermcmpProcess::spawn();
