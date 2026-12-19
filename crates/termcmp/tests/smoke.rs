@@ -424,7 +424,7 @@ fn test_popup_defers_until_display_after_osc_only_pty_read() {
     let mark_before_redraw = proc.output_len();
     proc.send_line(&harness::osc_printf_cmd(
         &build_osc7772_envelope("git ", 4),
-        "_tc_defer_gate",
+        gate,
     ));
 
     let popup_rendered = proc.wait_for_bytes_after(
