@@ -464,7 +464,7 @@ fn test_popup_renders_for_osc_with_inline_display_byte() {
 
     // OSC 7772 envelope + printable byte in a single `printf` payload. The
     // shell emits both before parking on `read`, so the popup must eventually
-    // render without any external `advance_display` nudge. Same-batch
+    // render without any external nudge. Same-batch
     // coalescing into one PTY read is not asserted here — kernel chunking can
     // split the bytes across reads and the proxy's deferred path is allowed
     // to resolve it.
