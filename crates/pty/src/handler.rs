@@ -2992,7 +2992,6 @@ impl InputHandler {
             self.compact_mode,
         );
 
-
         // Stage every overlay byte into inner_buf first.  All calls here are
         // normal method calls on &mut self — no borrow-checker issue.  The
         // resulting bytes are then handed to with_overlay_update_frame so the
