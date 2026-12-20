@@ -2992,9 +2992,6 @@ impl InputHandler {
             self.compact_mode,
         );
 
-        let feedback_only_repaint_after_scroll = self.suggestions.is_empty()
-            && !matches!(&feedback, FeedbackKind::None)
-            && self.overlay_scroll_deficit > 0;
 
         // Stage every overlay byte into inner_buf first.  All calls here are
         // normal method calls on &mut self — no borrow-checker issue.  The
@@ -3004,15 +3001,21 @@ impl InputHandler {
         // helper is a no-op and the single write_all below provides atomicity.
         let mut inner_buf = Vec::with_capacity(2048);
 
-        // 1. Clear prior popup if no scroll is needed.
-        let can_clear_old = additional_scroll == 0 && !feedback_only_repaint_after_scroll;
-        if can_clear_old {
-            if let Some(ref layout) = self.last_layout {
-                overlay::clear_popup_unframed(&mut inner_buf, layout);
-            }
-            // Clear the previous detail box in lockstep so it can't survive a
-            // popup repaint as a ghost rectangle.
-            if let Some(ref det) = self.last_detail_layout {
+        // 1. Clear the prior main popup before any viewport scroll.  The
+        // scroll shifts the terminal contents but does not guarantee the old
+        // popup lands exactly under the new one: when the new popup is
+        // narrower or shorter (common while typing) leftover columns/rows of
+        // the old popup would stay visible as stacked popups.  Clearing here
+        // emits the clear bytes at the old popup's pre-scroll coordinates,
+        // which is exactly where it currently sits.
+        if let Some(layout) = &self.last_layout {
+            overlay::clear_popup_unframed(&mut inner_buf, layout);
+        }
+        // The detail box is cleared only when no scroll happens: with a
+        // scroll its old position is handled after the scroll by the
+        // uncovered-clear pass below, which knows the shifted coordinates.
+        if additional_scroll == 0 {
+            if let Some(det) = &self.last_detail_layout {
                 clear_detail_box(&mut inner_buf, det);
             }
         }
@@ -3405,6 +3408,15 @@ impl InputHandler {
     }
 
     pub fn render_indicator_only(&mut self, stdout: &mut dyn Write) {
+        // A render that hasn't been acknowledged yet is not on screen: its
+        // layout is still uncommitted. Painting the indicator row now would
+        // reuse that render's pending token (the caller enqueues
+        // `overlay_write_ticket()`), committing a layout these bytes never
+        // drew — a later repaint would then clear a phantom popup. Skip;
+        // the feedback tick retries in ~80ms once the write is acknowledged.
+        if self.pending_overlay_render.is_some() {
+            return;
+        }
         let Some(layout) = self.last_layout.clone() else {
             return;
         };
@@ -7650,7 +7662,7 @@ mod tests {
     }
 
     #[test]
-    fn test_render_at_skips_old_clear_when_new_render_scrolls() {
+    fn test_render_at_clears_old_popup_when_new_render_scrolls() {
         let mut handler = make_visible_handler(numbered_suggestions(8));
         handler.overlay_scroll_deficit = 4;
         handler.last_layout = Some(PopupLayout {
@@ -7666,8 +7678,8 @@ mod tests {
 
         let output = String::from_utf8_lossy(&buf);
         assert!(
-            !output.contains("\x1b[20;71H"),
-            "stale clear at old popup coordinates must be skipped before viewport scroll: {output:?}"
+            output.contains("\x1b[20;71H"),
+            "the old popup must be cleared at its pre-scroll coordinates before the viewport scroll: {output:?}"
         );
         assert!(
             output.contains("\x1b[24;1H"),
@@ -8283,14 +8295,14 @@ mod tests {
     }
 
     #[test]
-    fn test_render_at_skips_old_clear_when_feedback_only_render_scrolls() {
+    fn test_render_at_clears_old_layout_when_feedback_only_render_scrolls() {
         let mut handler = make_handler();
         handler.overlay_scroll_deficit = 4;
         handler.last_layout = Some(PopupLayout {
-            start_row: 19,
+            start_row: 12,
             start_col: 70,
             width: 10,
-            height: 1,
+            height: 3,
             scroll_deficit: 4,
         });
         handler.feedback = AsyncFeedback::Loading {
@@ -8302,10 +8314,13 @@ mod tests {
         handler.commit_overlay_write(handler.overlay_write_ticket());
 
         let output = String::from_utf8_lossy(&buf);
-        assert!(
-            !output.contains("\x1b[20;71H"),
-            "stale feedback-only clear at old popup coordinates must be skipped: {output:?}"
-        );
+        for row in 12..15 {
+            let clear = format!("\x1b[{};71H", row + 1);
+            assert!(
+                output.contains(&clear),
+                "old popup row {row} must be cleared before the feedback-only repaint: {output:?}"
+            );
+        }
         assert_eq!(
             handler
                 .last_layout
@@ -8363,6 +8378,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_render_at_clears_prior_popup_before_viewport_scroll() {
+        let mut handler = make_visible_handler(numbered_suggestions(8));
+        handler.last_layout = Some(PopupLayout {
+            start_row: 11,
+            start_col: 20,
+            width: 30,
+            height: 3,
+            scroll_deficit: 0,
+        });
+        let mut buf = Vec::new();
+
+        handler.render_at(&mut buf, 22, 0, 24, 80);
+
+        let output = String::from_utf8_lossy(&buf);
+        assert!(
+            output.contains("\x1b[24;1H"),
+            "setup must force a viewport scroll: {output:?}"
+        );
+        assert!(
+            output.contains("\x1b[12;21H"),
+            "the prior popup must be cleared at its pre-scroll coordinates even when \
+             the render scrolls the viewport: {output:?}"
+        );
+    }
+
+    #[test]
+    fn test_render_indicator_only_skips_while_popup_render_pending() {
+        let mut handler = make_visible_handler(numbered_suggestions(3));
+        handler.feedback = AsyncFeedback::Loading {
+            spawned_at: Instant::now(),
+        };
+        let mut popup = Vec::new();
+        handler.render_at(&mut popup, 5, 0, 24, 80);
+        assert!(
+            handler.pending_overlay_render.is_some(),
+            "setup: render_at must stage a pending render"
+        );
+
+        let mut indicator = Vec::new();
+        handler.render_indicator_only(&mut indicator);
+        assert!(
+            indicator.is_empty(),
+            "indicator repaint must not borrow an uncommitted popup render's token: \
+             {indicator:?}"
+        );
+
+        // After the popup write is acknowledged, the spinner repaint resumes
+        // at the committed layout.
+        handler.commit_overlay_write(handler.overlay_write_ticket());
+        let mut after = Vec::new();
+        handler.render_indicator_only(&mut after);
+        assert!(
+            !after.is_empty(),
+            "indicator repaint should resume once the popup layout is committed"
+        );
+    }
     #[test]
     fn test_apply_block_result_uses_live_geometry_when_word_unchanged() {
         let mut handler = make_handler();

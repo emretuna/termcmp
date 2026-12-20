@@ -2189,18 +2189,18 @@ fn write_overlay_if_current_using(
             h.discard_overlay_ownership_after_stale_write(ticket);
             return Ok(OverlayWriteOutcome::Stale);
         }
+        // Commit before the write: this keeps the invariant "pending render
+        // implies not yet written", so any render that runs while the write is
+        // blocked clears the in-flight layout instead of leaving stale pixels.
+        // The write queue is FIFO, so those clear bytes always execute after
+        // this write.
+        h.commit_overlay_write(ticket);
         // Deliberately drop the guard before touching stdout: a blocked
         // terminal write must never hold the input handler hostage.
     }
 
     match write_render_buf(render_buf) {
-        Ok(()) => {
-            match handler.lock() {
-                Ok(mut h) => h.commit_overlay_write(ticket),
-                Err(e) => tracing::warn!("overlay commit skipped (handler lock poisoned): {e}"),
-            }
-            Ok(OverlayWriteOutcome::Written)
-        }
+        Ok(()) => Ok(OverlayWriteOutcome::Written),
         Err(e) => {
             tracing::debug!("overlay stdout write/flush failed: {e}");
             Err(e)
@@ -3186,6 +3186,64 @@ mod tests {
             .lock()
             .expect("handler lock must be free during the overlay write");
         drop(guard);
+        release_tx.send(()).expect("release write");
+        let outcome = writer.join().expect("writer thread");
+        assert!(
+            matches!(outcome, Ok(OverlayWriteOutcome::Written)),
+            "expected a committed write, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn overlay_write_commits_layout_before_io() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _enter = runtime.enter();
+        let handler = Arc::new(Mutex::new(
+            InputHandler::new(terminal::TerminalProfile::for_ghostty(), ShellKind::Other)
+                .expect("handler"),
+        ));
+        let parser = parser_with_buffer("git ");
+        let (ticket, render_buf) = {
+            let mut h = handler.lock().expect("handler");
+            let mut render_buf = Vec::new();
+            h.trigger(&parser, &mut render_buf);
+            assert!(
+                !render_buf.is_empty(),
+                "setup: trigger should render a popup"
+            );
+            let ticket = h.overlay_write_ticket();
+            assert!(
+                ticket.render_token.is_some(),
+                "setup: the rendered popup must leave a pending render token"
+            );
+            (ticket, render_buf)
+        };
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let handler_for_write = Arc::clone(&handler);
+        let writer = std::thread::spawn(move || {
+            write_overlay_if_current_using(&handler_for_write, ticket, &render_buf, |_| {
+                started_tx.send(()).expect("signal started");
+                release_rx.recv().expect("wait for release");
+                Ok(())
+            })
+        });
+        started_rx.recv().expect("write started");
+        // The layout must be committed before the (blocked) I/O runs, so a
+        // render racing the write finds no pending render to leave stale.
+        assert!(
+            handler
+                .lock()
+                .expect("handler")
+                .overlay_write_ticket()
+                .render_token
+                .is_none(),
+            "layout must be committed before the overlay bytes are written"
+        );
         release_tx.send(()).expect("release write");
         let outcome = writer.join().expect("writer thread");
         assert!(
